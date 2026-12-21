@@ -204,19 +204,15 @@ data: {"token":" from","index":1}
 
 ---
 
-## Real-world value
+## Applicability
 
-This project demonstrates the skills that separate a "tutorial clone" from
-an engineer who can ship production AI systems:
+This project targets the following engineering competencies:
 
-- **Systems thinking:** reasoning about latency, memory, and concurrency —
-  not just calling an API.
-- **Rust proficiency:** ownership, async, traits, and zero-copy design on
-  the hot path.
-- **Measurement discipline:** every claim is backed by a reproducible
-  benchmark, not a screenshot.
-- **Failure awareness:** disconnects, backpressure, and crash recovery are
-  handled, not ignored.
+- Async Rust (tokio, axum, tower) on a latency-sensitive hot path.
+- Backpressure and cancellation handling in streaming systems.
+- Memory-constrained inference (quantization, KV-cache planning).
+- Reproducible benchmarking with documented methodology.
+- Failure-mode analysis (disconnects, partial failures, crash recovery).
 
 Relevant roles: AI Infrastructure Engineer, ML Systems Engineer, Backend
 Engineer (Rust), Platform Engineer.

@@ -178,10 +178,7 @@ fn run_generation(
         }
     };
 
-    let last_logits = match logits.squeeze(0).and_then(|t| {
-        let last = t.dims()[0] - 1;
-        t.get(last)
-    }) {
+    let last_logits = match logits.squeeze(0) {
         Ok(l) => l,
         Err(e) => {
             let _ = tx.blocking_send(TokenChunk { token: format!("[error: logits: {e}]"), index: 0 });
@@ -189,9 +186,8 @@ fn run_generation(
         }
     };
 
-    let mut next_token = sample_token(&last_logits, temperature);
     let eos_id = *inner.eos_token_id.lock().unwrap();
-
+    let mut next_token = sample_token(&last_logits, temperature);
     for i in 0..max_tokens {
         if let Some(eos) = eos_id {
             if next_token == eos { break; }
@@ -213,7 +209,7 @@ fn run_generation(
             Ok(l) => l,
             Err(_) => break,
         };
-        let last = match logits.squeeze(0).and_then(|t| t.get(0)) {
+        let last = match logits.squeeze(0) {
             Ok(l) => l,
             Err(_) => break,
         };

@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/common",
+    "crates/engine",
+    "crates/server",
+    "crates/bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+# async runtime
+tokio = { version = "1", features = ["full"] }
+# web
+axum = { version = "0.7", features = ["macros"] }
+tower = "0.5"
+# serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# errors
+anyhow = "1"
+# logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# metrics / time
+tokio-stream = "0.1"
+futures = "0.3"
+# cli
+clap = { version = "4", features = ["derive"] }

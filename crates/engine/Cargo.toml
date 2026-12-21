@@ -1,0 +1,12 @@
+[package]
+name = "velox-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+velox-common = { path = "../common" }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+async-trait = "0.1"
+anyhow = { workspace = true }

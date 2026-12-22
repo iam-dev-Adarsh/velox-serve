@@ -2,6 +2,9 @@
 target/
 **/target/
 
+# Local GGUF models and tokenizer (downloaded separately)
+models/
+
 # Node
 node_modules/
 .pnp*

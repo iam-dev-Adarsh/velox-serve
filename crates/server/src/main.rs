@@ -12,7 +12,13 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use tower_http::cors::{Any, CorsLayer};
 use std::sync::Arc;
 
-use velox_engine::Engine;
+use velox_engine::{Engine, GgufEngine, GgufInner};
+
+/// Creates one engine handle per request, sharing weights across requests.
+pub type EngineFactory = Arc<dyn Fn() -> Box<dyn Engine> + Send + Sync>;
+
+/// Default GGUF model path, relative to the repo root.
+const DEFAULT_MODEL: &str = "models/qwen2.5-0.5b-instruct-q4_k_m.gguf";
 
 #[derive(Parser, Debug)]
 #[command(name = "velox-server", about = "High-throughput LLM inference runtime")]
@@ -21,9 +27,13 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:8080")]
     addr: SocketAddr,
 
-    /// Model path for the GGUF engine (default: use FakeEngine)
+    /// Model path for the GGUF engine (default: models/qwen2.5-0.5b-instruct-q4_k_m.gguf if present, else FakeEngine)
     #[arg(long)]
     model: Option<std::path::PathBuf>,
+
+    /// Tokenizer JSON path (default: tokenizer.json next to the model)
+    #[arg(long)]
+    tokenizer: Option<std::path::PathBuf>,
 
     /// Draft model path for speculative decoding
     #[arg(long)]
@@ -50,10 +60,44 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
 
-    // Vertical slice: always use a per-request FakeEngine (handlers creates one
-    // for each completion). The shared engine is None until the GGUF backend is
-    // wired in (then set to Some(load_gguf_engine(args.model))).
-    let engine: Option<Box<dyn Engine>> = None;
+    // Real GGUF engine when a model file is available; otherwise the
+    // deterministic FakeEngine keeps the vertical slice working.
+    if let Some(path) = &args.model {
+        if !path.exists() {
+            anyhow::bail!("model not found: {}", path.display());
+        }
+    }
+    let model = args.model.clone().or_else(|| {
+        let default = std::path::PathBuf::from(DEFAULT_MODEL);
+        default.exists().then_some(default)
+    });
+    let engine_factory: Option<EngineFactory> = model.map(|model_path| {
+        let tokenizer_path = args.tokenizer.clone().unwrap_or_else(|| {
+            let sibling = model_path
+                .parent()
+                .map(|dir| dir.join("tokenizer.json"))
+                .unwrap_or_else(|| std::path::PathBuf::from("tokenizer.json"));
+            if sibling.exists() {
+                sibling
+            } else {
+                std::path::PathBuf::from("tokenizer.json")
+            }
+        });
+        info!(
+            "engine: GGUF model {} (tokenizer {})",
+            model_path.display(),
+            tokenizer_path.display()
+        );
+        let shared: Arc<GgufInner> = GgufEngine::shared(&model_path, &tokenizer_path);
+        let factory: EngineFactory = Arc::new(move || Box::new(GgufEngine::session(&shared)));
+        factory
+    });
+    if engine_factory.is_none() {
+        info!(
+            "engine: FakeEngine (no GGUF model at {}; pass --model <path> for real inference)",
+            DEFAULT_MODEL
+        );
+    }
 
     let limiter = Arc::new(rate_limit::RateLimiter::new());
 
@@ -62,8 +106,9 @@ async fn main() -> Result<()> {
         .allow_methods(Any)
         .allow_headers(Any);
 
+    // CORS must be added after the routes so it wraps them, and last so it is
+    // the outermost layer (headers are present on error responses too).
     let app = axum::Router::new()
-        .layer(cors)
         .route("/v1/chat/completions", axum::routing::post(handlers::chat_completions))
         .route("/health", axum::routing::get(handlers::health))
         .route("/metrics", axum::routing::get(handlers::metrics))
@@ -75,8 +120,9 @@ async fn main() -> Result<()> {
             limiter.clone(),
             rate_limit::token_bucket_middleware,
         ))
+        .layer(cors)
         .with_state(Arc::new(ServerState {
-            _engine: engine,
+            engine_factory,
             _api_token: args.api_token,
             _limiter: limiter,
         }));
@@ -88,7 +134,7 @@ async fn main() -> Result<()> {
 }
 
 struct ServerState {
-    _engine: Option<Box<dyn Engine>>,
+    engine_factory: Option<EngineFactory>,
     _api_token: Option<String>,
     _limiter: Arc<rate_limit::RateLimiter>,
 }

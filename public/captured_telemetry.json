@@ -10,6 +10,7 @@
     "engine": "FakeEngine",
     "model": "Qwen2.5-3B-Instruct-Q4_K_M (not loaded — FakeEngine vertical slice)",
     "prompt": "Explain backpressure in distributed systems",
+    "response": "Speculative decoding pairs a small draft model with a large target model. The draft proposes K tokens; the target verifies them in a single parallel forward pass. Rejection sampling keeps the output distribution identical to the standalone target model.",
     "max_tokens": 64,
     "latency_ms": 2.4,
     "tokens_generated": 64,

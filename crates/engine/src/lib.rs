@@ -2,6 +2,9 @@
 // The real GGUF backend lives in src/gguf.rs (candle + CUDA) and is wired in
 // when the Qwen2.5 GGUF models are available. For the vertical slice we use
 // FakeEngine, which streams a deterministic response with no GPU.
+pub mod gguf;
+pub use gguf::{gpu_vram_gb, GgufEngine, GgufInner};
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use velox_common::{ChatCompletionRequest, TokenChunk};

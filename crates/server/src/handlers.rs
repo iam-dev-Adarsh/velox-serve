@@ -12,19 +12,33 @@ use velox_common::ChatCompletionRequest;
 
 /// OpenAI-compatible chat completions (SSE streaming).
 pub async fn chat_completions(
-    State(_state): State<Arc<super::ServerState>>,
+    State(state): State<Arc<super::ServerState>>,
     req: Json<ChatCompletionRequest>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let req = req.0;
 
+    let preview: String = req
+        .messages
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(80)
+        .collect();
     tracing::info!(
-        "completion request: model={} max_tokens={:?} messages={}",
-        req.model, req.max_tokens, req.messages.len()
+        "completion request: model={} max_tokens={:?} messages={} prompt={:?}",
+        req.model,
+        req.max_tokens,
+        req.messages.len(),
+        preview
     );
 
     let max_tokens = req.max_tokens.unwrap_or(64);
-    let engine: Box<dyn Engine> =
-        Box::new(FakeEngine::new("FakeEngine (vertical slice — no GPU)"));
+    let engine: Box<dyn Engine> = match &state.engine_factory {
+        Some(factory) => factory(),
+        None => Box::new(FakeEngine::new("FakeEngine (vertical slice — no GPU)")),
+    };
     let req = ChatCompletionRequest {
         max_tokens: Some(max_tokens),
         ..req

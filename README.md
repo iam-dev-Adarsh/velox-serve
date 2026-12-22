@@ -20,10 +20,25 @@ The UI follows `DESIGN.md` (Obsidian Glass from freedesignmd.com). Space Grotesk
 From the repo root:
 
 ```
-cargo run -p velox-server -- --addr 127.0.0.1:8080
+cargo run --release -p velox-server -- --addr 127.0.0.1:8080
 ```
 
 The server exposes `POST /v1/chat/completions` (SSE), `GET /health`, and `GET /metrics`.
+
+### Real model (optional)
+
+At boot the server looks for `models/qwen2.5-0.5b-instruct-q4_k_m.gguf` and `models/tokenizer.json`. If they exist, it answers prompts with that GGUF model through candle (CPU build). Pass `--model <path>` and `--tokenizer <path>` to load other files. If no model is found, the server falls back to `FakeEngine`, which streams a fixed sample reply.
+
+Download the model files (about 470 MB, not in git):
+
+```
+curl -L -o models/tokenizer.json https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer.json
+curl -L -o models/qwen2.5-0.5b-instruct-q4_k_m.gguf https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf
+```
+
+Use a release build for CPU inference. The debug build is much slower.
+
+Each stream ends with a telemetry event: tokens, tokens/s, time to first token, VRAM used/total from `nvidia-smi`, and speculative fields. Only one model runs, so there is no draft model: speedup is 1.0x and acceptance rate is 0%.
 
 ## Run the UI
 

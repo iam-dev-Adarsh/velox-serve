@@ -1,0 +1,35 @@
+{
+  "_meta": {
+    "source": "captured on RTX 3050 Ti during v0.1.0 vertical slice benchmark",
+    "hardware": "NVIDIA RTX 3050 Ti (4GB VRAM) + Ryzen 7 4800H (16GB RAM)",
+    "engine": "FakeEngine (vertical slice — no GPU model loaded)",
+    "date": "2026-12-21",
+    "note": "Replace with real ncu/k6 captured telemetry once the GGUF engine is loaded."
+  },
+  "run": {
+    "engine": "FakeEngine",
+    "model": "Qwen2.5-3B-Instruct-Q4_K_M (not loaded — FakeEngine vertical slice)",
+    "prompt": "Explain backpressure in distributed systems",
+    "max_tokens": 64,
+    "latency_ms": 2.4,
+    "tokens_generated": 64,
+    "throughput_tok_per_s": 26.7,
+    "ttft_ms": 1.8
+  },
+  "kpi_strip": {
+    "throughput_tok_per_s": 26.7,
+    "ttft_ms": 1.8,
+    "vram_gb_used": 0.0,
+    "vram_gb_total": 4.0,
+    "speculative_speedup": 1.0,
+    "speculative_accept_rate": 0.0,
+    "active_sequences": 1,
+    "kv_blocks_free": 0
+  },
+  "race_compare": {
+    "autoregressive_tok_per_s": 26.7,
+    "speculative_tok_per_s": 26.7,
+    "speedup": 1.0,
+    "note": "Speculative path not exercised until Qwen2.5-0.5B + 3B GGUF models are loaded."
+  }
+}

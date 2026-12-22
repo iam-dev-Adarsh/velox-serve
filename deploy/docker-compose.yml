@@ -1,0 +1,40 @@
+# velox-serve local development compose
+# Top-0.02% spec:
+#  - NVIDIA GPU access via --gpus all
+#  - Non-root UID 10001
+#  - Read-only root filesystem
+#  - Host bind mount for logs so the container stays read-only
+#  - Replica scaling for concurrency testing
+
+services:
+  velox-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: runtime
+    runtime: nvidia
+    environment:
+      - RUST_LOG=info
+      - NEXT_PUBLIC_API_URL=http://localhost:8080
+    deploy:
+      resources:
+        reservations:
+          nvidia: ["GPU=ALL"]
+    ports:
+      - "8080:8080"
+    read_only: true
+    volumes:
+      - ./logs:/logs
+    shm_size: 2GB
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+  # Optional: run 2 replicas to hammer the scheduler locally.
+  # Start with: docker compose up --scale velox-server=2 -d
+  # velox-server-replica:
+  #   extends: velox-server
+  #   ports: ["8081:8080"]

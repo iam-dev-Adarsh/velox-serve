@@ -1,32 +1,51 @@
-//! Shared domain types for velox-serve.
-//!
-//! One wire format for HTTP, engine, and bench. Same struct used for
-//! request body and SSE payload — no manual JSON mapping.
-
+// velox-common — shared types. Single wire format across crates.
 use serde::{Deserialize, Serialize};
 
-/// Request accepted by POST /generate.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GenerateRequest {
-    pub prompt: String,
-    #[serde(default)]          // missing field -> None (not an error)
-    pub max_tokens: Option<usize>,
-    #[serde(default)]
-    pub temperature: Option<f32>, // None = greedy decoding
-}
-
-/// Single token emitted over the SSE stream.
+/// A single token chunk streamed over SSE from the server to the UI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenChunk {
     pub token: String,
-    pub index: usize,          // 0-based position in this response
+    pub index: usize,
+    pub logprob: Option<f32>,
+    pub is_finished: bool,
 }
 
-/// Aggregated metrics for a completed request.
+/// Chat completion request (OpenAI-compatible subset we support).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChatCompletionRequest {
+    pub model: String,
+    pub messages: Vec<ChatMessage>,
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub max_tokens: Option<usize>,
+    pub stream: Option<bool>,
+    pub seed: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+/// SSE event line payload the UI actually consumes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Metrics {
-    pub ttft_ms: f64,         // Time-To-First-Token
-    pub tokens_per_sec: f64,   // steady-state throughput
-    pub total_tokens: usize,
-    pub vram_used_mb: Option<u64>, // None in CPU/replay mode
+pub struct SseEvent {
+    pub id: Option<String>,
+    pub delta: Option<String>,
+    pub finish_reason: Option<String>,
+    pub is_final: bool,
+}
+
+/// Metrics the UI renders in the KPI strip.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LiveMetrics {
+    pub throughput_tok_per_s: Option<f32>,
+    pub ttft_ms: Option<f32>,
+    pub vram_gb_used: Option<f32>,
+    pub vram_gb_total: Option<f32>,
+    pub speculative_speedup: Option<f32>,
+    pub speculative_accept_rate: Option<f32>,
+    pub active_sequences: Option<usize>,
+    pub kv_blocks_free: Option<usize>,
 }

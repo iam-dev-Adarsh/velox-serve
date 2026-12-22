@@ -1,5 +1,32 @@
-/target
-Cargo.lock
+# Rust
+target/
+**/target/
+
+# Node
+node_modules/
+.pnp*
+.pnp.cjs
+.pnp.loader.mjs
+
+# Next.js
+.next/
+out/
+
+# Build / logs
 *.log
+*~
+*.tmp
+
+# Environment
 .env
+.env.local
+.env.*.local
+.env.production
+.env.development.local
+.env.test.local
+.env.staging.local
+
+# OS
 .DS_Store
+Thumbs.db
+ 데스크톱.ini

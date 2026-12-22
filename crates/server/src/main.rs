@@ -1,90 +1,94 @@
-use axum::{
-    extract::State,
-    response::sse::{Event, KeepAlive, Sse},
-    routing::post, Json, Router,
-};
+// velox-server — axum HTTP + SSE streaming endpoint.
+mod handlers;
+mod rate_limit;
+mod pacing;
+mod auth;
+
+use std::net::SocketAddr;
+use anyhow::Result;
 use clap::Parser;
-use futures::Stream;
-use std::path::PathBuf;
-use std::pin::Pin;
-use std::sync::Arc;
-use tokio::net::TcpListener;
-use tokio::sync::mpsc;
-use tokio_stream::StreamExt;
+use tracing::{info};
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use tower_http::cors::{Any, CorsLayer};
-use tokio_stream::wrappers::ReceiverStream;
-use tracing_subscriber::EnvFilter;
-use velox_common::GenerateRequest;
-use velox_engine::{Engine, FakeEngine, GgufEngine};
+use std::sync::Arc;
+
+use velox_engine::Engine;
 
 #[derive(Parser, Debug)]
-#[command(name = "velox-server")]
+#[command(name = "velox-server", about = "High-throughput LLM inference runtime")]
 struct Args {
+    /// HTTP listen address
     #[arg(long, default_value = "127.0.0.1:8080")]
-    addr: String,
-    #[arg(long, default_value_t = 30)]
-    delay_ms: u64,
+    addr: SocketAddr,
+
+    /// Model path for the GGUF engine (default: use FakeEngine)
     #[arg(long)]
-    model: Option<PathBuf>,
+    model: Option<std::path::PathBuf>,
+
+    /// Draft model path for speculative decoding
     #[arg(long)]
-    tokenizer: Option<PathBuf>,
+    draft_model: Option<std::path::PathBuf>,
+
+    /// Speculative lookahead K (default 5, clamp [2,6])
+    #[arg(long, default_value_t = 5)]
+    draft_k: usize,
+
+    /// Bearer token for API auth (off by default — no auth when absent)
+    #[arg(long)]
+    api_token: Option<String>,
 }
 
-#[derive(Clone)]
-struct AppState { engine: Arc<dyn Engine> }
-
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
+async fn main() -> Result<()> {
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::EnvFilter::from_default_env()
+                .add_directive("velox_server=info".parse().expect("bad filter directive")),
+        )
+        .with(tracing_subscriber::fmt::layer())
         .init();
 
     let args = Args::parse();
 
-    let engine: Arc<dyn Engine> = if let Some(model_path) = &args.model {
-        let tok_path = args.tokenizer.clone().unwrap_or_else(|| {
-            model_path.parent().unwrap_or_else(|| std::path::Path::new("."))
-                .join("tokenizer.json")
-        });
-        tracing::info!("loading GGUF model from {}", model_path.display());
-        Arc::new(GgufEngine::new(model_path, tok_path))
-    } else {
-        tracing::info!("no model specified, using stub engine");
-        Arc::new(FakeEngine { delay_ms: args.delay_ms })
-    };
+    // Vertical slice: always use a per-request FakeEngine (handlers creates one
+    // for each completion). The shared engine is None until the GGUF backend is
+    // wired in (then set to Some(load_gguf_engine(args.model))).
+    let engine: Option<Box<dyn Engine>> = None;
 
-    let state = AppState { engine };
+    let limiter = Arc::new(rate_limit::RateLimiter::new());
 
-    let app = Router::new()
-        .route("/generate", post(generate))
-        .layer(CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any))
-        .with_state(state);
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
 
-    let listener = TcpListener::bind(&args.addr).await?;
-    tracing::info!("velox-server listening on {}", args.addr);
+    let app = axum::Router::new()
+        .layer(cors)
+        .route("/v1/chat/completions", axum::routing::post(handlers::chat_completions))
+        .route("/health", axum::routing::get(handlers::health))
+        .route("/metrics", axum::routing::get(handlers::metrics))
+        .layer(axum::middleware::from_fn_with_state(
+            args.api_token.clone(),
+            auth::require_auth,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            limiter.clone(),
+            rate_limit::token_bucket_middleware,
+        ))
+        .with_state(Arc::new(ServerState {
+            _engine: engine,
+            _api_token: args.api_token,
+            _limiter: limiter,
+        }));
+
+    info!("velox-server listening on http://{}", args.addr);
+    let listener = tokio::net::TcpListener::bind(args.addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
 }
 
-async fn generate(
-    State(state): State<AppState>,
-    Json(req): Json<GenerateRequest>,
-) -> Sse<Pin<Box<dyn Stream<Item = Result<Event, axum::Error>> + Send>>> {
-    let stream: Pin<Box<dyn Stream<Item = Result<Event, axum::Error>> + Send>> =
-        match state.engine.generate(req).await {
-            Ok(s) => {
-                let mapped = s.map(|chunk| {
-                    Ok(Event::default().data(serde_json::to_string(&chunk).unwrap()))
-                });
-                Box::pin(mapped)
-            }
-            Err(e) => {
-                tracing::error!("generate failed: {e}");
-                let (tx, rx) = mpsc::channel(1);
-                let _ = tx.send(Ok(Event::default().data(format!("[error: {e}]")))).await;
-                drop(tx);
-                Box::pin(ReceiverStream::new(rx))
-            }
-        };
-    Sse::new(stream).keep_alive(KeepAlive::default())
+struct ServerState {
+    _engine: Option<Box<dyn Engine>>,
+    _api_token: Option<String>,
+    _limiter: Arc<rate_limit::RateLimiter>,
 }

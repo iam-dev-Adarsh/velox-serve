@@ -1,0 +1,26 @@
+{
+  "_meta": {
+    "schema": "velox-serve/model-manifest/v1",
+    "purpose": "SHA-256 weight verification at boot. The Rust engine reads this file and rejects any .gguf whose digest does not match.",
+    "note": "Fill in real digests once Qwen2.5-3B-Instruct-Q4_K_M.gguf and Qwen2.5-0.5B-Instruct-Q4_K_M.gguf are downloaded."
+  },
+  "models": [
+    {
+      "name": "Qwen2.5-3B-Instruct-Q4_K_M",
+      "filename": "Qwen2.5-3B-Instruct-Q4_K_M.gguf",
+      "expected_size_bytes": 2022261760,
+      "sha256": "<fill-in>",
+      "source": "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/Qwen2.5-3B-Instruct-Q4_K_M.gguf"
+    },
+    {
+      "name": "Qwen2.5-0.5B-Instruct-Q4_K_M",
+      "filename": "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+      "expected_size_bytes": 350000000,
+      "sha256": "<fill-in>",
+      "source": "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"
+    }
+  ],
+  "signed_by": "adarsh",
+  "signed_at": "2026-12-21T00:00:00Z",
+  "signature": "<fill-in>"
+}

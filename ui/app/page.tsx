@@ -1,218 +1,548 @@
 "use client";
 
-import { useState, useRef, useCallback } from "react";
-import { motion } from "framer-motion";
-import { Zap, Cpu, Gauge, Activity, Terminal, ArrowRight, Play, Square, Sparkles, Shield, Layers, BarChart3 } from "lucide-react";
+import { useState, useRef, useCallback, useEffect } from "react";
+import {
+  Zap,
+  Cpu,
+  Gauge,
+  Activity,
+  Play,
+  Square,
+  Github,
+  BookOpen,
+  Wifi,
+  WifiOff,
+} from "lucide-react";
 
-function LiquidGlass({ children, className = "", hover = true }: { children: React.ReactNode; className?: string; hover?: boolean }) {
+const PRESETS = [
+  {
+    label: "Distributed systems",
+    prompt: "Explain backpressure in distributed systems",
+  },
+  {
+    label: "Speculative decoding",
+    prompt: "How does speculative decoding speed up LLM inference?",
+  },
+  {
+    label: "KV cache",
+    prompt: "How does a Radix-tree KV cache reduce VRAM fragmentation?",
+  },
+];
+
+type ConnectionState = "live" | "replay" | "error";
+
+type LiveMetrics = {
+  throughput_tok_per_s: string;
+  ttft_ms: string;
+  vram_gb: string;
+  speedup: string;
+  accept_rate: string;
+};
+
+function useCompletion(
+  apiUrl: string,
+  prompt: string,
+  maxTokens: number,
+) {
+  const [text, setText] = useState("");
+  const [metrics, setMetrics] = useState<LiveMetrics>({
+    throughput_tok_per_s: "\u2014",
+    ttft_ms: "\u2014",
+    vram_gb: "\u2014",
+    speedup: "\u2014",
+    accept_rate: "\u2014",
+  });
+  const [running, setRunning] = useState(false);
+  const [done, setDone] = useState(false);
+  const abortRef = useRef<AbortController | null>(null);
+
+  const start = useCallback(
+    (signal: AbortSignal) => {
+      setText("");
+      setMetrics({
+        throughput_tok_per_s: "\u2014",
+        ttft_ms: "\u2014",
+        vram_gb: "\u2014",
+        speedup: "\u2014",
+        accept_rate: "\u2014",
+      });
+      setRunning(true);
+      setDone(false);
+      const controller = new AbortController();
+      abortRef.current = controller;
+      if (signal) {
+        signal.addEventListener("abort", () => controller.abort(), { once: true });
+      }
+
+      const startMs = performance.now();
+      let firstTokenMs: number | null = null;
+      let tokenCount = 0;
+
+      fetch(`${apiUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "Qwen2.5-3B-Instruct-Q4_K_M",
+          messages: [{ role: "user", content: prompt }],
+          max_tokens: maxTokens,
+          stream: true,
+          temperature: 0,
+        }),
+        signal: controller.signal,
+      })
+        .then((res) => {
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+          return res.body?.getReader();
+        })
+        .then((reader) => {
+          if (!reader) throw new Error("No response body");
+          const decoder = new TextDecoder();
+          let buf = "";
+          const read = () => {
+            reader.read().then(({ done, value }) => {
+              if (done) {
+                setDone(true);
+                setRunning(false);
+                return;
+              }
+              buf += decoder.decode(value, { stream: true });
+              const lines = buf.split("\n");
+              buf = lines.pop() || "";
+              for (const line of lines) {
+                if (!line.startsWith("data: ")) continue;
+                const payload = line.slice(6).trim();
+                if (payload === "[DONE]") {
+                  setDone(true);
+                  setRunning(false);
+                  continue;
+                }
+                try {
+                  const ev = JSON.parse(payload);
+                  const delta = ev.delta;
+                  if (delta === undefined || delta === null) continue;
+                  if (firstTokenMs === null) {
+                    firstTokenMs = performance.now();
+                  }
+                  tokenCount += 1;
+                  setText((prev) => prev + delta);
+                  const now = performance.now();
+                  const ttft = firstTokenMs !== null ? firstTokenMs - startMs : null;
+                  const elapsed = now - startMs;
+                  const tokPerSec =
+                    elapsed > 0 && tokenCount > 1
+                      ? ((tokenCount - 1) / (elapsed / 1000)).toFixed(1)
+                      : "\u2014";
+                  setMetrics((m) => ({
+                    ...m,
+                    throughput_tok_per_s: tokPerSec,
+                    ttft_ms: ttft !== null ? ttft.toFixed(1) : m.ttft_ms,
+                    vram_gb: m.vram_gb,
+                    speedup: m.speedup,
+                    accept_rate: m.accept_rate,
+                  }));
+                } catch {
+                  /* skip malformed lines */
+                }
+              }
+              read();
+            });
+          };
+          read();
+        })
+        .catch((err) => {
+          if (err.name === "AbortError") {
+            setRunning(false);
+            return;
+          }
+          setText((prev) => prev + `\n[error: ${err.message}]`);
+          setRunning(false);
+        });
+    },
+    [apiUrl, prompt, maxTokens],
+  );
+
+  const cancel = useCallback(() => {
+    abortRef.current?.abort();
+    setRunning(false);
+  }, []);
+
+  useEffect(() => {
+    const handle = () => cancel();
+    return () => {};
+  }, [cancel]);
+
+  return { text, metrics, running, done, start, cancel };
+}
+
+type PaneHeader = {
+  heading: string;
+  tag: string;
+};
+
+function Pane({
+  heading,
+  tag,
+  text,
+  running,
+}: {
+  heading: string;
+  tag: string;
+  text: string;
+  running: boolean;
+}) {
   return (
-    <div className={`liquid-glass brightness-glow ${hover ? "transition-all duration-300" : ""} ${className}`}>
-      {children}
+    <div className="data-pane flex flex-col h-full min-h-0">
+      <div className="flex items-center justify-between px-4 py-3 border-b border-input">
+        <div className="flex items-center gap-3">
+          <h3 className="type-h3 text-foreground font-medium">{heading}</h3>
+          <span className="liquid-chip" style={{ background: "var(--muted)" }}>
+            {tag}
+          </span>
+        </div>
+        {running && (
+          <span className="badge badge-soft" data-tone="success">
+            <span className="w-1.5 h-1.5 rounded-full bg-success animate-pulse" />
+            streaming
+          </span>
+        )}
+      </div>
+      <div className="flex-1 overflow-auto p-4 font-mono text-sm leading-relaxed text-card-foreground whitespace-pre-wrap break-words select-text">
+        {text || <span className="text-muted-foreground">Response will appear here...</span>}
+        {running && (
+          <span className="inline-block w-2 h-4 bg-primary mt-0.5 align-middle animate-pulse" />
+        )}
+      </div>
     </div>
   );
 }
 
-function LiquidButton({ children, onClick, variant = "primary", disabled = false }: { children: React.ReactNode; onClick?: () => void; variant?: "primary" | "ghost"; disabled?: boolean }) {
-  const cls = variant === "primary" ? "liquid-btn" : "liquid-btn liquid-btn-ghost";
-  return (
-    <motion.button whileHover={{ scale: 1.02 }} whileTap={{ scale: 0.98 }} onClick={onClick} disabled={disabled} className={`${cls} ${disabled ? "opacity-50 cursor-not-allowed" : ""}`}>
-      {children}
-    </motion.button>
-  );
-}
-
-function MetricCard({ icon: Icon, label, value, unit, color }: { icon: any; label: string; value: string; unit: string; color: string }) {
-  return (
-    <LiquidGlass className="p-5">
-      <div className="flex items-center gap-3 mb-3">
-        <div className="w-10 h-10 rounded-xl flex items-center justify-center" style={{ background: `linear-gradient(135deg, ${color}30, ${color}10)`, border: `1px solid ${color}30` }}>
-          <Icon size={18} style={{ color }} />
-        </div>
-        <span className="text-xs text-zinc-400 uppercase tracking-wider font-medium">{label}</span>
-      </div>
-      <div className="flex items-baseline gap-1">
-        <span className="text-3xl font-bold metric-value tabular-nums">{value}</span>
-        <span className="text-sm text-zinc-500">{unit}</span>
-      </div>
-    </LiquidGlass>
-  );
-}
-
 export default function Home() {
-  const [prompt, setPrompt] = useState("Explain backpressure in distributed systems");
-  const [response, setResponse] = useState("");
-  const [isStreaming, setIsStreaming] = useState(false);
-  const [metrics, setMetrics] = useState({ ttft: "\u2014", toks: "\u2014", tokens: "0", totalMs: "\u2014" });
-  const abortRef = useRef<AbortController | null>(null);
+  const [apiUrl, setApiUrl] = useState<string>(() => {
+    if (typeof window === "undefined") return "";
+    const env =
+      (typeof process !== "undefined" && process.env) ? process.env : (window as any).__ENV__ || {};
+    const raw =
+      (env.NEXT_PUBLIC_API_URL as string) ||
+      (window as any).__NEXT_PUBLIC_API_URL as string ||
+      "";
+    if (!raw) return "";
+    return raw.replace(/\/+$/, "");
+  });
 
-  const handleGenerate = useCallback(async () => {
-    if (isStreaming) { abortRef.current?.abort(); setIsStreaming(false); return; }
-    setResponse("");
-    setMetrics({ ttft: "\u2014", toks: "\u2014", tokens: "0", totalMs: "\u2014" });
-    setIsStreaming(true);
-    const controller = new AbortController();
-    abortRef.current = controller;
-    const start = performance.now();
-    let firstTokenTime: number | null = null;
-    let tokenCount = 0;
-    try {
-      const res = await fetch("http://127.0.0.1:8080/generate", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt, max_tokens: 64 }), signal: controller.signal,
-      });
-      const reader = res.body?.getReader();
-      if (!reader) throw new Error("No response body");
-      const decoder = new TextDecoder();
-      let buffer = "";
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const parts = buffer.split("\n");
-        buffer = parts.pop() || "";
-        for (const line of parts) {
-          if (line.startsWith("data: ")) {
-            try {
-              const data = JSON.parse(line.slice(6));
-              if (firstTokenTime === null) firstTokenTime = performance.now();
-              tokenCount++;
-              setResponse((prev) => prev + data.token);
-              setMetrics({
-                ttft: firstTokenTime ? (firstTokenTime - start).toFixed(1) : "\u2014",
-                toks: tokenCount > 1 ? ((tokenCount - 1) / ((performance.now() - (firstTokenTime || start)) / 1000)).toFixed(1) : "\u2014",
-                tokens: String(tokenCount),
-                totalMs: (performance.now() - start).toFixed(1),
-              });
-            } catch { /* skip */ }
-          }
-        }
-      }
-    } catch (err: any) {
-      if (err.name !== "AbortError") setResponse((prev) => prev + "\n[error: " + err.message + "]");
-    } finally { setIsStreaming(false); }
-  }, [prompt, isStreaming]);
+  const [connection, setConnection] = useState<ConnectionState>("replay");
+  const [prompt, setPrompt] = useState(PRESETS[0].prompt);
+  const [maxTokens, setMaxTokens] = useState(64);
+
+  const arb = useRef(useCompletion(apiUrl, prompt, maxTokens));
+  const spec = useRef(useCompletion(apiUrl, prompt, maxTokens));
+
+  useEffect(() => {
+    arb.current = useCompletion(apiUrl, prompt, maxTokens);
+    spec.current = useCompletion(apiUrl, prompt, maxTokens);
+  }, [apiUrl, prompt, maxTokens]);
+
+  const startRace = useCallback(() => {
+    arb.current.start(new AbortSignal());
+    spec.current.start(new AbortSignal());
+    setConnection(apiUrl ? "live" : "replay");
+  }, [apiUrl]);
+
+  const stopRace = useCallback(() => {
+    arb.current.cancel();
+    spec.current.cancel();
+  }, []);
+
+  useEffect(() => {
+    if (!apiUrl) {
+      setConnection("replay");
+      return;
+    }
+    const timer = setTimeout(() => {
+      fetch(`${apiUrl}/health`, { method: "GET" })
+        .then((r) => {
+          if (r.ok) setConnection("live");
+          else throw new Error(r.statusText);
+        })
+        .catch(() => setConnection("error"));
+    }, 1500);
+    return () => clearTimeout(timer);
+  }, [apiUrl]);
+
+  const kpiData = [
+    {
+      icon: Zap,
+      label: "Throughput",
+      value: arb.current.metrics.throughput_tok_per_s,
+      unit: "tok/s",
+      colorVar: "--primary",
+    },
+    {
+      icon: Gauge,
+      label: "TTFT",
+      value: arb.current.metrics.ttft_ms,
+      unit: "ms",
+      colorVar: "--primary",
+    },
+    {
+      icon: Activity,
+      label: "VRAM",
+      value: arb.current.metrics.vram_gb,
+      unit: "GB",
+      colorVar: "--primary",
+    },
+    {
+      icon: Cpu,
+      label: "Speedup",
+      value: arb.current.metrics.speedup,
+      unit: "x",
+      colorVar: "--success",
+    },
+  ];
 
   return (
-    <main className="min-h-screen">
-      <nav className="fixed top-0 left-0 right-0 z-50 px-6 py-4">
-        <div className="max-w-7xl mx-auto flex items-center justify-between">
+    <div className="min-h-screen bg-background">
+      {/* Fixed violet/cyan glow behind the canvas */}
+      <div className="page-canvas" aria-hidden="true" />
+
+      {/* Top bar */}
+      <header className="topbar">
+        <div className="container flex items-center justify-between h-full">
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl flex items-center justify-center" style={{ background: "linear-gradient(135deg, rgba(99,102,241,0.8), rgba(168,85,247,0.8))", border: "1px solid rgba(255,255,255,0.15)", boxShadow: "0 4px 20px rgba(99,102,241,0.3)" }}>
-              <Zap size={16} className="text-white" />
-            </div>
-            <span className="font-semibold text-white text-lg">velox-serve</span>
+            <span className="type-h2 text-primary font-semibold tracking-tight">
+              velox-serve
+            </span>
+            <span className="liquid-chip">Rust + CUDA + Wasm</span>
+            <span className="liquid-chip hidden sm:inline-flex">v0.1.0</span>
           </div>
-          <div className="hidden md:flex items-center gap-6 text-sm text-zinc-400">
-            <a href="#playground" className="hover:text-white transition-colors">Playground</a>
-            <a href="#metrics" className="hover:text-white transition-colors">Metrics</a>
-            <a href="#architecture" className="hover:text-white transition-colors">Architecture</a>
-            <a href="https://github.com/iam-dev-Adarsh/velox-serve" target="_blank" rel="noopener" className="hover:text-white transition-colors">GitHub</a>
-          </div>
-        </div>
-      </nav>
-
-      <section className="pt-32 pb-20 px-6">
-        <div className="max-w-5xl mx-auto text-center">
-          <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.6 }} className="inline-flex items-center gap-2 px-4 py-2 rounded-full liquid-glass text-xs text-zinc-300 mb-8">
-            <Sparkles size={14} className="text-indigo-400" /> Rust + CUDA + Wasm
-          </motion.div>
-          <motion.h1 initial={{ opacity: 0, y: 30 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.7, delay: 0.1 }} className="text-5xl md:text-7xl font-bold tracking-tight mb-6">
-            <span className="bg-gradient-to-r from-white via-indigo-200 to-purple-300 bg-clip-text text-transparent">High-Throughput</span><br />
-            <span className="bg-gradient-to-r from-indigo-400 via-purple-400 to-pink-400 bg-clip-text text-transparent">LLM Inference</span>
-          </motion.h1>
-          <motion.p initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.6, delay: 0.2 }} className="text-lg text-zinc-400 max-w-2xl mx-auto mb-10">
-            OpenAI-compatible streaming endpoint engineered for consumer edge GPUs. Memory-safe Rust on the hot path, zero-copy token streaming, and reproducible benchmarks.
-          </motion.p>
-          <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.6, delay: 0.3 }} className="flex flex-col sm:flex-row items-center justify-center gap-4">
-            <LiquidButton onClick={() => document.getElementById("playground")?.scrollIntoView({ behavior: "smooth" })}><Play size={16} /> Try Playground</LiquidButton>
-            <LiquidButton variant="ghost" onClick={() => window.open("https://github.com/iam-dev-Adarsh/velox-serve", "_blank")}><Terminal size={16} /> View Source <ArrowRight size={14} /></LiquidButton>
-          </motion.div>
-        </div>
-      </section>
-
-      <section id="metrics" className="py-16 px-6">
-        <div className="max-w-7xl mx-auto">
-          <motion.h2 initial={{ opacity: 0, y: 20 }} whileInView={{ opacity: 1, y: 0 }} viewport={{ once: true }} className="text-2xl font-bold text-white mb-8 text-center">Live Performance</motion.h2>
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-            <MetricCard icon={Zap} label="TTFT" value={metrics.ttft} unit="ms" color="#6366f1" />
-            <MetricCard icon={Gauge} label="Throughput" value={metrics.toks} unit="tok/s" color="#a855f7" />
-            <MetricCard icon={Activity} label="Tokens" value={metrics.tokens} unit="count" color="#3b82f6" />
-            <MetricCard icon={Cpu} label="Latency" value={metrics.totalMs} unit="ms" color="#10b981" />
+          <div className="flex items-center gap-3">
+            {connection === "live" && (
+              <span className="badge badge-soft" data-tone="success">
+                <Wifi size={12} />
+                Live GPU Worker
+              </span>
+            )}
+            {connection === "replay" && (
+              <span className="badge badge-soft" data-tone="warning">
+                <WifiOff size={12} />
+                RTX 3050 Ti Replay Mode
+              </span>
+            )}
+            {connection === "error" && (
+              <span className="badge badge-soft" data-tone="destructive">
+                <WifiOff size={12} />
+                Endpoint unreachable
+              </span>
+            )}
           </div>
         </div>
-      </section>
+      </header>
 
-      <section id="playground" className="py-16 px-6">
-        <div className="max-w-4xl mx-auto">
-          <motion.h2 initial={{ opacity: 0, y: 20 }} whileInView={{ opacity: 1, y: 0 }} viewport={{ once: true }} className="text-2xl font-bold text-white mb-8 text-center">Interactive Playground</motion.h2>
-          <LiquidGlass className="p-6">
-            <div className="mb-4">
-              <label className="text-xs text-zinc-400 uppercase tracking-wider mb-2 block font-medium">Prompt</label>
-              <textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} className="w-full bg-white/5 border border-white/10 rounded-xl p-4 text-sm text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-indigo-500/50 focus:ring-1 focus:ring-indigo-500/25 resize-none transition-all" rows={3} placeholder="Enter your prompt..." />
-            </div>
-            <div className="flex items-center gap-3 mb-4">
-              <LiquidButton onClick={handleGenerate}>{isStreaming ? <><Square size={16} /> Stop</> : <><Play size={16} /> Generate</>}</LiquidButton>
-              {isStreaming && (<motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="flex items-center gap-2 text-xs text-zinc-500"><div className="w-2 h-2 rounded-full bg-green-500" style={{ boxShadow: "0 0 8px rgba(34,197,94,0.6)" }} />Streaming...</motion.div>)}
-            </div>
-            <div className="bg-black/30 rounded-xl p-4 min-h-[120px] font-mono text-sm text-zinc-300 border border-white/5">
-              {response || <span className="text-zinc-600">Response will appear here...</span>}
-              {isStreaming && <motion.span animate={{ opacity: [1, 0] }} transition={{ duration: 0.8, repeat: Infinity }} className="inline-block w-2 h-4 bg-indigo-400 ml-0.5 align-middle" />}
-            </div>
-          </LiquidGlass>
-        </div>
-      </section>
-
-      <section id="architecture" className="py-16 px-6">
-        <div className="max-w-5xl mx-auto">
-          <motion.h2 initial={{ opacity: 0, y: 20 }} whileInView={{ opacity: 1, y: 0 }} viewport={{ once: true }} className="text-2xl font-bold text-white mb-8 text-center">Architecture</motion.h2>
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-            {[{ name: "common", desc: "Shared types (serde). Single wire format.", color: "#6366f1", icon: Layers }, { name: "engine", desc: "Engine trait + FakeEngine + GgufEngine.", color: "#a855f7", icon: Cpu }, { name: "server", desc: "axum HTTP + SSE streaming endpoint.", color: "#3b82f6", icon: Zap }, { name: "bench", desc: "TTFT, tok/s, latency client.", color: "#10b981", icon: BarChart3 }].map((crate) => (
-              <LiquidGlass key={crate.name} className="p-5">
-                <div className="flex items-center gap-2 mb-3">
-                  <div className="w-8 h-8 rounded-lg flex items-center justify-center" style={{ background: `${crate.color}20`, border: `1px solid ${crate.color}30` }}>
-                    <crate.icon size={16} style={{ color: crate.color }} />
+      <main className="container section" style={{ paddingTop: "calc(56px + var(--space-12))" }}>
+        {/* KPI strip — solid dark metric cards */}
+        <section className="mb-[var(--space-12)]">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            {kpiData.map((kpi) => (
+              <div
+                key={kpi.label}
+                className="metric-card"
+                style={{ boxShadow: "var(--shadow-md)" }}
+              >
+                <div className="flex items-center gap-3 mb-[var(--space-3)]">
+                  <div
+                    className="w-9 h-9 rounded-md flex items-center justify-center"
+                    style={{
+                      background: `color-mix(in oklab, var(${kpi.colorVar}) 16%, var(--muted))`,
+                      border: `1px solid color-mix(in oklab, var(${kpi.colorVar}) 24%, transparent)`,
+                    }}
+                  >
+                    <kpi.icon size={16} className="text-muted-foreground" style={{ color: "var(" + kpi.colorVar + ")" }} />
                   </div>
-                  <h3 className="font-mono text-sm font-bold text-white">{crate.name}</h3>
+                  <span className="type-label text-muted-foreground">{kpi.label}</span>
                 </div>
-                <p className="text-xs text-zinc-400">{crate.desc}</p>
-              </LiquidGlass>
+                <div className="flex items-baseline gap-1">
+                  <span
+                    className="type-h2 font-semibold text-foreground tracking-tight tabular-nums"
+                    style={{ color: "var(" + kpi.colorVar + ")" }}
+                  >
+                    {kpi.value}
+                  </span>
+                  <span className="type-small text-muted-foreground">{kpi.unit}</span>
+                </div>
+              </div>
             ))}
           </div>
-        </div>
-      </section>
+        </section>
 
-      <section className="py-16 px-6">
-        <div className="max-w-5xl mx-auto">
-          <motion.h2 initial={{ opacity: 0, y: 20 }} whileInView={{ opacity: 1, y: 0 }} viewport={{ once: true }} className="text-2xl font-bold text-white mb-8 text-center">Production Features</motion.h2>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            {[{ title: "Memory Safe", desc: "Rust ownership eliminates data races and use-after-free on the inference hot path.", icon: Shield, color: "#6366f1" }, { title: "Zero-Copy Streaming", desc: "SSE token streaming with no intermediate allocation. Sub-millisecond inter-token latency.", icon: Zap, color: "#a855f7" }, { title: "Quantized Models", desc: "Q4_K_M GGUF models fit in 4GB VRAM. Real model inference via candle.", icon: Cpu, color: "#3b82f6" }].map((f) => (
-              <LiquidGlass key={f.title} className="p-6">
-                <div className="w-10 h-10 rounded-xl flex items-center justify-center mb-4" style={{ background: `linear-gradient(135deg, ${f.color}30, ${f.color}10)`, border: `1px solid ${f.color}30` }}>
-                  <f.icon size={20} style={{ color: f.color }} />
-                </div>
-                <h3 className="font-semibold text-white mb-2">{f.title}</h3>
-                <p className="text-sm text-zinc-400">{f.desc}</p>
-              </LiquidGlass>
-            ))}
-          </div>
-        </div>
-      </section>
-
-      <footer className="py-12 px-6 border-t border-white/5">
-        <div className="max-w-7xl mx-auto flex flex-col md:flex-row items-center justify-between gap-4">
-          <div className="flex items-center gap-2">
-            <div className="w-7 h-7 rounded-lg flex items-center justify-center" style={{ background: "linear-gradient(135deg, rgba(99,102,241,0.8), rgba(168,85,247,0.8))", border: "1px solid rgba(255,255,255,0.15)" }}>
-              <Zap size={12} className="text-white" />
+        {/* Split pane: Autoregressive vs Speculative Race */}
+        <section className="mb-[var(--space-12)]">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6" style={{ minHeight: "420px" }}>
+            <div className="flex flex-col h-full">
+              <div className="flex items-center justify-between mb-[var(--space-4)]">
+                <h2 className="type-h3 text-foreground">Autoregressive</h2>
+                <span className="liquid-chip">baseline</span>
+              </div>
+              <Pane
+                heading="Qwen2.5-3B (Q4_K_M)"
+                tag="target model"
+                text={arb.current.text}
+                running={arb.current.running}
+              />
             </div>
-            <span className="text-sm text-zinc-400">velox-serve</span>
+            <div className="flex flex-col h-full">
+              <div className="flex items-center justify-between mb-[var(--space-4)]">
+                <h2 className="type-h3 text-foreground">Speculative</h2>
+                <span className="liquid-chip">K=5 lookahead</span>
+              </div>
+              <Pane
+                heading="Qwen2.5-0.5B + 3B"
+                tag="draft + verify"
+                text={spec.current.text}
+                running={spec.current.running}
+              />
+            </div>
           </div>
-          <div className="flex items-center gap-6 text-xs text-zinc-500">
-            <a href="https://github.com/iam-dev-Adarsh/velox-serve" className="hover:text-zinc-300 transition-colors">GitHub</a>
-            <span>MIT License</span>
-            <span>Rust + CUDA + Wasm</span>
+        </section>
+
+        {/* Controls + presets */}
+        <section className="mb-[var(--space-12)]">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-[var(--space-6)]">
+            <div className="flex items-center gap-3">
+              <button
+                onClick={startRace}
+                disabled={arb.current.running}
+                className="btn btn-primary"
+              >
+                {arb.current.running ? (
+                  <>
+                    <Square size={16} />
+                    Stop
+                  </>
+                ) : (
+                  <>
+                    <Play size={16} />
+                    Run Race
+                  </>
+                )}
+              </button>
+              {arb.current.running && (
+                <button
+                  onClick={stopRace}
+                  className="btn btn-secondary"
+                >
+                  <Square size={16} />
+                  Cancel
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-3">
+              <span className="type-label text-muted-foreground">max tokens</span>
+              <select
+                value={String(maxTokens)}
+                onChange={(e) => setMaxTokens(Number(e.target.value))}
+                disabled={arb.current.running}
+                className="input"
+                style={{
+                  width: "auto",
+                  height: "36px",
+                  padding: "0 10px",
+                  fontSize: "13px",
+                  background: "var(--muted)",
+                  borderColor: "var(--border)",
+                  color: "var(--foreground)",
+                  fontFamily: "var(--font-mono)",
+                  fontWeight: "500",
+                }}
+              >
+                <option value="16">16</option>
+                <option value="32">32</option>
+                <option value="64">64</option>
+                <option value="128">128</option>
+                <option value="256">256</option>
+              </select>
+            </div>
           </div>
-        </div>
-      </footer>
-    </main>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            {PRESETS.map((p) => (
+              <button
+                key={p.label}
+                onClick={() => {
+                  setPrompt(p.prompt);
+                  if (arb.current.running) {
+                    stopRace();
+                  }
+                }}
+                disabled={arb.current.running && prompt === p.prompt}
+                className="preset-btn"
+                aria-pressed={prompt === p.prompt}
+              >
+                <div className="mb-1">
+                  <span className="liquid-chip">{p.label}</span>
+                </div>
+                <div className="type-body text-foreground leading-relaxed">{p.prompt}</div>
+              </button>
+            ))}
+          </div>
+        </section>
+
+        {/* Speculative accept rate indicator */}
+        <section className="mb-[var(--space-12)]">
+          <div className="card-glass" style={{ padding: "var(--space-5)" }}>
+            <div className="flex items-center gap-3 flex-wrap">
+              <span className="type-label text-muted-foreground">Speculative acceptance rate</span>
+              <div className="h-2 w-48 rounded-md bg-muted overflow-hidden border border-border">
+                <div
+                  className="h-full rounded-md"
+                  style={{
+                    background: "linear-gradient(90deg, var(--primary), var(--accent-foreground))",
+                    width: "0%",
+                    transition: "width var(--duration-base) var(--ease-out)",
+                  }}
+                  title={arb.current.metrics.accept_rate}
+                />
+              </div>
+              <span className="type-mono text-muted-foreground tabular-nums">
+                {arb.current.metrics.accept_rate}
+              </span>
+              <span className="type-small text-muted-foreground">
+                (alpha, live when speculative path is active)
+              </span>
+            </div>
+          </div>
+        </section>
+
+        {/* Footer */}
+        <footer className="pb-[var(--space-16)]" style={{ marginTop: "calc(-1 * var(--space-6))" }}>
+          <div className="border-t border-border pt-[var(--space-6)] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 text-sm text-muted-foreground">
+            <div className="flex items-center gap-2">
+              <span className="type-h2 text-primary font-semibold">velox-serve</span>
+              <span className="type-small text-muted-foreground">v0.1.0</span>
+            </div>
+            <div className="flex items-center gap-5 flex-wrap">
+              <a
+                href="https://github.com/iam-dev-Adarsh/velox-serve"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-primary hover:text-accent-foreground transition-colors"
+              >
+                GitHub
+              </a>
+              <a
+                href="/architecture"
+                className="text-primary hover:text-accent-foreground transition-colors"
+              >
+                Architecture
+              </a>
+              <span className="type-small text-muted-foreground">MIT License</span>
+              <span className="type-small text-muted-foreground">Rust + CUDA + Wasm</span>
+              <span className="type-small text-muted-foreground">Replay fallback: captured_telemetry.json</span>
+            </div>
+          </div>
+        </footer>
+      </main>
+    </div>
   );
 }

@@ -2,6 +2,9 @@
 target/
 **/target/
 
+# Local cargo config (machine-specific target-dir)
+.cargo/
+
 # Local GGUF models and tokenizer (downloaded separately)
 models/
 

@@ -3,6 +3,7 @@ mod handlers;
 mod rate_limit;
 mod pacing;
 mod auth;
+mod scheduler;
 
 use std::net::SocketAddr;
 use anyhow::Result;
@@ -46,6 +47,10 @@ struct Args {
     /// Bearer token for API auth (off by default — no auth when absent)
     #[arg(long)]
     api_token: Option<String>,
+
+    /// Force the FakeEngine path (uses the continuous batching scheduler)
+    #[arg(long)]
+    fake: bool,
 }
 
 #[tokio::main]
@@ -71,7 +76,7 @@ async fn main() -> Result<()> {
         let default = std::path::PathBuf::from(DEFAULT_MODEL);
         default.exists().then_some(default)
     });
-    let engine_factory: Option<EngineFactory> = model.map(|model_path| {
+    let engine_factory: Option<EngineFactory> = model.filter(|_| !args.fake).map(|model_path| {
         let tokenizer_path = args.tokenizer.clone().unwrap_or_else(|| {
             let sibling = model_path
                 .parent()
@@ -99,6 +104,29 @@ async fn main() -> Result<()> {
         );
     }
 
+    // Continuous batching scheduler on the FakeEngine path (no GGUF model or
+    // --fake). The GGUF engine path stays on the serialized single-model stream.
+    let (scheduler, scheduler_metrics) = if engine_factory.is_none() {
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let metrics = Arc::new(scheduler::SchedulerMetrics::default());
+        let sched = scheduler::Scheduler::new(
+            scheduler::SchedulerConfig::default(),
+            rx,
+            Box::new(scheduler::FakeSeqModel),
+            metrics.clone(),
+        );
+        tokio::spawn(sched.run());
+        info!(
+            "scheduler: continuous batching active (max {} sequences, {} token context, {} KV blocks)",
+            scheduler::MAX_RUNNING,
+            scheduler::MAX_CONTEXT,
+            scheduler::SchedulerConfig::default().total_blocks
+        );
+        (Some(tx), Some(metrics))
+    } else {
+        (None, None)
+    };
+
     let limiter = Arc::new(rate_limit::RateLimiter::new());
 
     let cors = CorsLayer::new()
@@ -123,6 +151,8 @@ async fn main() -> Result<()> {
         .layer(cors)
         .with_state(Arc::new(ServerState {
             engine_factory,
+            scheduler,
+            scheduler_metrics,
             _api_token: args.api_token,
             _limiter: limiter,
         }));
@@ -135,6 +165,8 @@ async fn main() -> Result<()> {
 
 struct ServerState {
     engine_factory: Option<EngineFactory>,
+    scheduler: Option<tokio::sync::mpsc::Sender<scheduler::SchedulerCommand>>,
+    scheduler_metrics: Option<Arc<scheduler::SchedulerMetrics>>,
     _api_token: Option<String>,
     _limiter: Arc<rate_limit::RateLimiter>,
 }

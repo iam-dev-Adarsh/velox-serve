@@ -3,6 +3,8 @@
 // when the Qwen2.5 GGUF models are available. For the vertical slice we use
 // FakeEngine, which streams a deterministic response with no GPU.
 pub mod gguf;
+pub mod kv_cache;
+pub mod qwen2;
 pub use gguf::{gpu_vram_gb, GgufEngine, GgufInner};
 
 use async_trait::async_trait;
@@ -37,6 +39,10 @@ pub struct EngineTelemetry {
     pub vram_gb_used: Option<f32>,
     pub kv_blocks_total: Option<usize>,
     pub kv_blocks_free: Option<usize>,
+    pub kv_blocks_used: Option<usize>,
+    pub prefix_cache_hits: Option<u64>,
+    pub prefix_cache_misses: Option<u64>,
+    pub prefix_cache_hit_rate: Option<f32>,
     pub draft_accept_rate: Option<f32>,
     pub speculative_speedup: Option<f32>,
 }

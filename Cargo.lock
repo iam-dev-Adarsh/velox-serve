@@ -2781,6 +2781,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "candle-core",
+ "candle-nn",
  "candle-transformers",
  "serde",
  "tokenizers 0.22.2",

@@ -56,11 +56,36 @@ pub async fn health() -> Json<serde_json::Value> {
     }))
 }
 
-pub async fn metrics() -> Json<serde_json::Value> {
+pub async fn metrics(State(state): State<Arc<super::ServerState>>) -> Json<serde_json::Value> {
+    let telemetry = state.engine_factory.as_ref().map(|factory| factory().telemetry());
+    let (model, kv_cache) = match telemetry {
+        Some(t) => (
+            "GGUF engine",
+            json!({
+                "total_blocks": t.kv_blocks_total,
+                "free_blocks": t.kv_blocks_free,
+                "used_blocks": t.kv_blocks_used,
+                "prefix_cache_hits": t.prefix_cache_hits,
+                "prefix_cache_misses": t.prefix_cache_misses,
+                "prefix_cache_hit_rate": t.prefix_cache_hit_rate,
+            }),
+        ),
+        None => (
+            "FakeEngine (vertical slice)",
+            json!({
+                "total_blocks": null,
+                "free_blocks": null,
+                "used_blocks": null,
+                "prefix_cache_hits": null,
+                "prefix_cache_misses": null,
+                "prefix_cache_hit_rate": null,
+            }),
+        ),
+    };
     Json(json!({
         "engine": "velox-server",
         "version": "0.1.0",
-        "model": "FakeEngine (vertical slice)",
-        "note": "Prometheus /metrics with real telemetry when GGUF engine is loaded.",
+        "model": model,
+        "kv_cache": kv_cache,
     }))
 }

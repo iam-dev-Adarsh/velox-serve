@@ -66,6 +66,7 @@ pub fn stream_completion(
             Some((used, total)) => (Some(used), Some(total)),
             None => (None, None),
         };
+        let eng = engine.telemetry();
         // Single-model serving: no draft model runs, so the speculative path
         // is not active. Speedup vs the baseline path is 1.0x and draft
         // acceptance is 0%.
@@ -79,6 +80,12 @@ pub fn stream_completion(
             "vram_gb_total": vram_total,
             "speculative_speedup": 1.0,
             "speculative_accept_rate": 0.0,
+            "kv_blocks_total": eng.kv_blocks_total,
+            "kv_blocks_free": eng.kv_blocks_free,
+            "kv_blocks_used": eng.kv_blocks_used,
+            "prefix_cache_hits": eng.prefix_cache_hits,
+            "prefix_cache_misses": eng.prefix_cache_misses,
+            "prefix_cache_hit_rate": eng.prefix_cache_hit_rate,
         });
         if tx.send(Ok(Event::default().data(telemetry.to_string()))).await.is_ok() {
             let _ = tx.send(Ok(Event::default().event("stop"))).await;

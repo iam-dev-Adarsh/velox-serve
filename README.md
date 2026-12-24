@@ -20,14 +20,14 @@ The UI follows `DESIGN.md` (Obsidian Glass from freedesignmd.com). Space Grotesk
 From the repo root:
 
 ```
-cargo run --release -p velox-server -- --addr 127.0.0.1:8080
+cargo run --release -p velox-server --features cuda -- --addr 127.0.0.1:8080
 ```
 
 The server exposes `POST /v1/chat/completions` (SSE), `GET /health`, and `GET /metrics`.
 
 ### Real model (optional)
 
-At boot the server looks for `models/qwen2.5-0.5b-instruct-q4_k_m.gguf` and `models/tokenizer.json`. If they exist, it answers prompts with that GGUF model through candle (CPU build). Pass `--model <path>` and `--tokenizer <path>` to load other files. If no model is found, the server falls back to `FakeEngine`, which streams a fixed sample reply.
+At boot the server looks for `models/qwen2.5-0.5b-instruct-q4_k_m.gguf` and `models/tokenizer.json`. If they exist, it answers prompts with that GGUF model through candle (CPU build by default). For the GPU build add `--features cuda` to `cargo run` / `cargo build` (for example `cargo run --release -p velox-server --features cuda -- --addr 127.0.0.1:8080`). Pass `--model <path>` and `--tokenizer <path>` to load other files. If no model is found, the server falls back to `FakeEngine`, which streams a fixed sample reply.
 
 Download the model files (about 470 MB, not in git):
 

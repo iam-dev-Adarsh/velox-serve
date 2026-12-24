@@ -13,11 +13,15 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 candle-core = "0.11.1"
 candle-nn = "0.11.1"
-candle-transformers = { version = "0.11.1", features = ["cuda"] }
+candle-transformers = "0.11.1"
 tokenizers = "0.22.2"
 
 [features]
 cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
+
+[[example]]
+name = "graph_draft"
+required-features = ["cuda"]
 
 [profile.release]
 codegen-units = 1

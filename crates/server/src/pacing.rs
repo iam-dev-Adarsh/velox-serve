@@ -70,6 +70,8 @@ pub fn stream_completion(
         // Single-model serving: no draft model runs, so the speculative path
         // is not active. Speedup vs the baseline path is 1.0x and draft
         // acceptance is 0%.
+        let spec_speedup = eng.speculative_speedup.unwrap_or(1.0);
+        let accept_rate = eng.draft_accept_rate.unwrap_or(0.0);
         let telemetry = serde_json::json!({
             "telemetry": true,
             "engine": model_name,
@@ -78,8 +80,11 @@ pub fn stream_completion(
             "ttft_ms": (ttft_ms * 10.0).round() / 10.0,
             "vram_gb_used": vram_used,
             "vram_gb_total": vram_total,
-            "speculative_speedup": 1.0,
-            "speculative_accept_rate": 0.0,
+            "speculative_speedup": (spec_speedup * 100.0).round() / 100.0,
+            "speculative_accept_rate": (accept_rate * 1000.0).round() / 1000.0,
+            "accept_rate": (accept_rate * 1000.0).round() / 1000.0,
+            "k": eng.draft_k,
+            "target_passes": eng.target_passes.unwrap_or(0),
             "kv_blocks_total": eng.kv_blocks_total,
             "kv_blocks_free": eng.kv_blocks_free,
             "kv_blocks_used": eng.kv_blocks_used,

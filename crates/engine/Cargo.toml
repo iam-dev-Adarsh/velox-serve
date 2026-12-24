@@ -13,5 +13,13 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 candle-core = "0.11.1"
 candle-nn = "0.11.1"
-candle-transformers = "0.11.1"
+candle-transformers = { version = "0.11.1", features = ["cuda"] }
 tokenizers = "0.22.2"
+
+[features]
+cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3

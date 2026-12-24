@@ -5,7 +5,12 @@
 pub mod gguf;
 pub mod kv_cache;
 pub mod qwen2;
-pub use gguf::{gpu_vram_gb, GgufEngine, GgufInner};
+pub mod speculative;
+pub use gguf::{gpu_vram_gb, GgufEngine, GgufInner, ModelSlot};
+pub use speculative::{
+    adapt_k, rejection_step, sample_residual, speculative_decode, DraftLike, RejectOutcome, Rng,
+    SpecConfig, SpecResult, TargetLike,
+};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -45,6 +50,10 @@ pub struct EngineTelemetry {
     pub prefix_cache_hit_rate: Option<f32>,
     pub draft_accept_rate: Option<f32>,
     pub speculative_speedup: Option<f32>,
+    /// Adaptive speculative lookahead K in use when telemetry was read.
+    pub draft_k: Option<usize>,
+    /// Target verify passes made by this engine handle.
+    pub target_passes: Option<u64>,
 }
 
 /// Per-sequence state the engine mutates across forward steps.

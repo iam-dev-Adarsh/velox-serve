@@ -40,8 +40,8 @@ struct Args {
     #[arg(long)]
     draft_model: Option<std::path::PathBuf>,
 
-    /// Speculative lookahead K (default 5, clamp [2,6])
-    #[arg(long, default_value_t = 5)]
+    /// Speculative lookahead K (default 4, clamp [2,4])
+    #[arg(long, default_value_t = 4)]
     draft_k: usize,
 
     /// Bearer token for API auth (off by default — no auth when absent)
@@ -76,6 +76,12 @@ async fn main() -> Result<()> {
         let default = std::path::PathBuf::from(DEFAULT_MODEL);
         default.exists().then_some(default)
     });
+    if let Some(path) = &args.draft_model {
+        if !path.exists() {
+            anyhow::bail!("draft model not found: {}", path.display());
+        }
+    }
+    let draft_model = args.draft_model.clone();
     let engine_factory: Option<EngineFactory> = model.filter(|_| !args.fake).map(|model_path| {
         let tokenizer_path = args.tokenizer.clone().unwrap_or_else(|| {
             let sibling = model_path
@@ -88,13 +94,21 @@ async fn main() -> Result<()> {
                 std::path::PathBuf::from("tokenizer.json")
             }
         });
+        let draft_path = draft_model.clone();
         info!(
-            "engine: GGUF model {} (tokenizer {})",
+            "engine: GGUF model {} (tokenizer {}, draft {})",
             model_path.display(),
-            tokenizer_path.display()
+            tokenizer_path.display(),
+            draft_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "off".to_string())
         );
-        let shared: Arc<GgufInner> = GgufEngine::shared(&model_path, &tokenizer_path);
-        let factory: EngineFactory = Arc::new(move || Box::new(GgufEngine::session(&shared)));
+        let shared: Arc<GgufInner> =
+            GgufEngine::shared_with_draft(&model_path, &tokenizer_path, draft_path.as_deref());
+        let draft_k = args.draft_k;
+        let factory: EngineFactory =
+            Arc::new(move || Box::new(GgufEngine::session_with_k(&shared, draft_k)));
         factory
     });
     if engine_factory.is_none() {

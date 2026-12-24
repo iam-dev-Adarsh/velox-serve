@@ -16,7 +16,7 @@ use candle_core::{
     DType, Device, IndexOp, Result, Tensor,
 };
 use candle_transformers::{quantized_nn::RmsNorm, utils::repeat_kv};
-use candle_nn::{Embedding, Module};
+use candle_nn::Module;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -26,12 +26,95 @@ struct Mlp {
     feed_forward_w3: QMatMul,
 }
 
-impl Module for Mlp {
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let w1 = self.feed_forward_w1.forward(xs)?;
-        let w3 = self.feed_forward_w3.forward(xs)?;
-        self.feed_forward_w2
-            .forward(&(candle_nn::ops::silu(&w1)? * w3)?)
+/// Run a quantized matmul with a fixed row width so plain decode and the
+/// speculative verify batch use the same kernel and accumulation order.
+/// Rows beyond `seq` are padding copies; only the first `seq` rows are kept.
+fn qmm_fixed(qm: &QMatMul, x: &Tensor, width: Option<usize>) -> Result<Tensor> {
+    let Some(width) = width else {
+        return qm.forward(x);
+    };
+    let (b, seq, _) = x.dims3()?;
+    if b != 1 || seq <= width {
+        return qm.forward(x);
+    }
+    let mut outs = Vec::new();
+    let mut start = 0;
+    while start < seq {
+        let take = (seq - start).min(width);
+        let chunk = x.narrow(1, start, take)?;
+        outs.push(qmm_fixed(qm, &chunk, Some(width))?);
+        start += take;
+    }
+    Tensor::cat(&outs, 1)
+}
+
+thread_local! {
+    static OP_PROF: std::cell::RefCell<HashMap<String, (usize, f64, String, String)>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Time one op when `VELOX_OP_PROFILE` is set, syncing the device around it.
+fn op_prof(
+    name: &str,
+    device: &Device,
+    f: impl FnOnce() -> Result<Tensor>,
+) -> Result<Tensor> {
+    if std::env::var_os("VELOX_OP_PROFILE").is_none() {
+        return f();
+    }
+    device.synchronize()?;
+    let t = std::time::Instant::now();
+    let r = f()?;
+    device.synchronize()?;
+    let us = t.elapsed().as_secs_f64() * 1e6;
+    let dt = format!("{:?}", r.dtype());
+    let shp = format!("{:?}", r.dims());
+    OP_PROF.with(|m| {
+        let mut m = m.borrow_mut();
+        let e = m
+            .entry(name.to_string())
+            .or_insert((0, 0.0, String::new(), String::new()));
+        e.0 += 1;
+        e.1 += us;
+        e.2 = dt;
+        e.3 = shp;
+    });
+    Ok(r)
+}
+
+/// Log the top 5 ops by total time and clear the accumulator.
+fn op_prof_report(label: &str) {
+    if std::env::var_os("VELOX_OP_PROFILE").is_none() {
+        return;
+    }
+    OP_PROF.with(|m| {
+        let mut rows: Vec<(String, (usize, f64, String, String))> = m.borrow_mut().drain().collect();
+        rows.sort_by(|a, b| {
+            b.1 .1
+                .partial_cmp(&a.1 .1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let total: f64 = rows.iter().map(|r| r.1 .1).sum();
+        tracing::info!("op_profile {label} total_ms={:.2}", total / 1000.0);
+        for (name, (count, us, dt, shp)) in rows.iter().take(5) {
+            tracing::info!(
+                "op_profile {label}: {name} {dt} {shp} count={count} total_ms={:.2} avg_us={:.0}",
+                us / 1000.0,
+                us / *count as f64
+            );
+        }
+    });
+}
+
+impl Mlp {
+    fn forward(&self, xs: &Tensor, width: Option<usize>) -> Result<Tensor> {
+        let dev = xs.device();
+        let w1 = op_prof("mlp_w1", dev, || qmm_fixed(&self.feed_forward_w1, xs, width))?;
+        let w3 = op_prof("mlp_w3", dev, || qmm_fixed(&self.feed_forward_w3, xs, width))?;
+        let act = op_prof("mlp_act", dev, move || {
+            candle_nn::ops::silu(&w1)? * w3
+        })?;
+        op_prof("mlp_w2", dev, || qmm_fixed(&self.feed_forward_w2, &act, width))
     }
 }
 
@@ -79,13 +162,15 @@ impl LayerWeights {
         x: &Tensor,
         mask: Option<&Tensor>,
         index_pos: usize,
+        width: Option<usize>,
     ) -> Result<Tensor> {
         let _enter = self.span_attn.enter();
         let (b_sz, seq_len, n_embd) = x.dims3()?;
 
-        let q = self.attention_wq.forward(x)?;
-        let k = self.attention_wk.forward(x)?;
-        let v = self.attention_wv.forward(x)?;
+        let dev = x.device();
+        let q = op_prof("attn_wq", dev, || qmm_fixed(&self.attention_wq, x, width))?;
+        let k = op_prof("attn_wk", dev, || qmm_fixed(&self.attention_wk, x, width))?;
+        let v = op_prof("attn_wv", dev, || qmm_fixed(&self.attention_wv, x, width))?;
 
         let q = q.broadcast_add(&self.attention_bq)?;
         let k = k.broadcast_add(&self.attention_bk)?;
@@ -128,7 +213,9 @@ impl LayerWeights {
         let k = repeat_kv(k, self.n_head / self.n_kv_head)?;
         let v = repeat_kv(v, self.n_head / self.n_kv_head)?;
 
-        let att = (q.matmul(&k.t()?)? / (self.head_dim as f64).sqrt())?;
+        let att = op_prof("attn_qk", x.device(), || {
+            Ok((q.matmul(&k.t()?)? / (self.head_dim as f64).sqrt())?)
+        })?;
         let att = match mask {
             None => att,
             Some(mask) => {
@@ -136,23 +223,165 @@ impl LayerWeights {
                 masked_fill(&att, &mask, &self.neg_inf)?
             }
         };
-        let att = candle_nn::ops::softmax_last_dim(&att)?;
+        let att = op_prof("attn_softmax", x.device(), || {
+            candle_nn::ops::softmax_last_dim(&att)
+        })?;
         // Convert to contiguous as matmul doesn't support strided vs for now.
-        let y = att.matmul(&v.contiguous()?)?;
-        let y = y.transpose(1, 2)?.reshape(&[b_sz, seq_len, n_embd])?;
-        let y = self.attention_wo.forward(&y)?;
+        let y = op_prof("attn_av", x.device(), || att.matmul(&v.contiguous()?))?;
+        let y = y
+            .transpose(1, 2)?
+            .reshape(&[b_sz, seq_len, n_embd])?
+            .contiguous()?;
+        let y = op_prof("attn_wo", x.device(), || qmm_fixed(&self.attention_wo, &y, width))?;
         Ok(y)
+    }
+
+    /// Verify-batch attention: the same arithmetic as `forward_attn` with
+    /// `seq_len == 1`, applied to every row in order. Each row attends over the
+    /// growing KV cache with no mask and the same tensor shapes as plain decode,
+    /// so its output matches plain decode row for row.
+    fn forward_attn_verify(
+        &mut self,
+        x: &Tensor,
+        index_pos: usize,
+        width: usize,
+    ) -> Result<Tensor> {
+        let (b_sz, seq_len, n_embd) = x.dims3()?;
+        if b_sz != 1 {
+            return self.forward_attn(x, None, index_pos, Some(width));
+        }
+        let _enter = self.span_attn.enter();
+        let dev = x.device();
+        let q = op_prof("attn_wq", dev, || qmm_fixed(&self.attention_wq, x, Some(width)))?;
+        let k = op_prof("attn_wk", dev, || qmm_fixed(&self.attention_wk, x, Some(width)))?;
+        let v = op_prof("attn_wv", dev, || qmm_fixed(&self.attention_wv, x, Some(width)))?;
+        let q = q.broadcast_add(&self.attention_bq)?;
+        let k = k.broadcast_add(&self.attention_bk)?;
+        let v = v.broadcast_add(&self.attention_bv)?;
+        let q = q
+            .reshape((1, seq_len, self.n_head, self.head_dim))?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let k = k
+            .reshape((1, seq_len, self.n_kv_head, self.head_dim))?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let v = v
+            .reshape((1, seq_len, self.n_kv_head, self.head_dim))?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let q = self.apply_rotary_emb(&q, index_pos)?;
+        let k = self.apply_rotary_emb(&k, index_pos)?;
+        let kv_start = match &self.kv_cache {
+            None => 0,
+            Some((k_cache, v_cache)) => {
+                let n = k_cache.dims()[2];
+                self.kv_cache = Some((
+                    Tensor::cat(&[k_cache, &k], 2)?,
+                    Tensor::cat(&[v_cache, &v], 2)?,
+                ));
+                n
+            }
+        };
+        if kv_start == 0 && self.kv_cache.is_none() {
+            self.kv_cache = Some((k, v));
+        }
+        let (k_full, v_full) = self.kv_cache.clone().expect("kv cache set");
+        let k_rep = repeat_kv(k_full, self.n_head / self.n_kv_head)?;
+        let v_rep = repeat_kv(v_full, self.n_head / self.n_kv_head)?;
+        let mut ys = Vec::with_capacity(seq_len);
+        for r in 0..seq_len {
+            let q_r = q.narrow(2, r, 1)?;
+            let k_slice = k_rep.narrow(2, 0, kv_start + r + 1)?;
+            let v_slice = v_rep.narrow(2, 0, kv_start + r + 1)?;
+            let att = (q_r.matmul(&k_slice.t()?)? / (self.head_dim as f64).sqrt())?;
+            let att = candle_nn::ops::softmax_last_dim(&att)?;
+            let y = att.matmul(&v_slice)?;
+            ys.push(y);
+        }
+        let y = if seq_len == 1 {
+            ys.pop().expect("one row")
+        } else {
+            Tensor::cat(&ys, 2)?
+        };
+        let y = y
+            .transpose(1, 2)?
+            .reshape(&[1, seq_len, n_embd])?
+            .contiguous()?;
+        qmm_fixed(&self.attention_wo, &y, Some(width))
+    }
+
+    /// Decode one token for a fixed-size KV buffer and a device position slot.
+    /// Uses no host reads and no host-indexed slicing, so it can be captured in
+    /// a CUDA graph. `kv_cache` must hold fixed buffers of length `bucket`.
+    fn forward_attn_graph(&mut self, x: &Tensor, pos: &Tensor, bucket: usize) -> Result<Tensor> {
+        let (b_sz, seq_len, n_embd) = x.dims3()?;
+        let dev = x.device();
+        let q = qmm_fixed(&self.attention_wq, x, None)?;
+        let k = qmm_fixed(&self.attention_wk, x, None)?;
+        let v = qmm_fixed(&self.attention_wv, x, None)?;
+        let q = q.broadcast_add(&self.attention_bq)?;
+        let k = k.broadcast_add(&self.attention_bk)?;
+        let v = v.broadcast_add(&self.attention_bv)?;
+        let q = q
+            .reshape((b_sz, seq_len, self.n_head, self.head_dim))?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let k = k
+            .reshape((b_sz, seq_len, self.n_kv_head, self.head_dim))?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let v = v
+            .reshape((b_sz, seq_len, self.n_kv_head, self.head_dim))?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let cos = self.cos.index_select(pos, 0)?;
+        let sin = self.sin.index_select(pos, 0)?;
+        let q = candle_nn::rotary_emb::rope(&q, &cos, &sin)?;
+        let k = candle_nn::rotary_emb::rope(&k, &cos, &sin)?;
+        let (k_buf, v_buf) = self
+            .kv_cache
+            .as_ref()
+            .ok_or_else(|| candle_core::Error::msg("graph kv buffers not set"))?
+            .clone();
+        let idx = pos
+            .reshape((1, 1, 1, 1))?
+            .broadcast_as(k.dims())?
+            .contiguous()?;
+        k_buf.scatter_set(&idx, &k, 2)?;
+        v_buf.scatter_set(&idx, &v, 2)?;
+        let k = repeat_kv(k_buf, self.n_head / self.n_kv_head)?;
+        let v = repeat_kv(v_buf, self.n_head / self.n_kv_head)?;
+        let att = (q.matmul(&k.t()?)? / (self.head_dim as f64).sqrt())?;
+        let positions = Tensor::arange(0u32, bucket as u32, dev)?;
+        let pos_b = pos.reshape((1, 1, 1, 1))?.broadcast_as((1, 1, 1, bucket))?;
+        let allowed = positions
+            .reshape((1, 1, 1, bucket))?
+            .le(&pos_b)?
+            .broadcast_as(att.dims())?;
+        let att = allowed.where_cond(&att, &self.neg_inf.broadcast_as(att.dims())?)?;
+        let att = candle_nn::ops::softmax_last_dim(&att)?;
+        let y = att.matmul(&v.contiguous()?)?;
+        let y = y
+            .transpose(1, 2)?
+            .reshape(&[b_sz, seq_len, n_embd])?
+            .contiguous()?;
+        qmm_fixed(&self.attention_wo, &y, None)
     }
 }
 
 pub struct ModelWeights {
-    tok_embeddings: Embedding,
+    /// F32 embedding matrix kept on CPU to save GPU VRAM. Rows are gathered
+    /// on the host and the small result is copied to the model device.
+    tok_embeddings: Tensor,
     layers: Vec<LayerWeights>,
     norm: RmsNorm,
     output: QMatMul,
     masks: HashMap<(usize, usize), Tensor>,
     span: tracing::Span,
     span_output: tracing::Span,
+    /// Fixed batch width for quantized matmuls (None = no padding).
+    fixed_batch: Option<usize>,
 }
 
 fn precomput_freqs_cis(
@@ -200,8 +429,8 @@ impl ModelWeights {
 
         let neg_inf = Tensor::new(f32::NEG_INFINITY, device)?;
 
-        let tok_embeddings = ct.tensor(reader, "token_embd.weight", device)?;
-        let tok_embeddings = tok_embeddings.dequantize(device)?;
+        let tok_embeddings = ct.tensor(reader, "token_embd.weight", &Device::Cpu)?;
+        let tok_embeddings = tok_embeddings.dequantize(&Device::Cpu)?;
         let norm = RmsNorm::from_qtensor(
             ct.tensor(reader, "output_norm.weight", device)?,
             rms_norm_eps,
@@ -281,14 +510,27 @@ impl ModelWeights {
         let span_output = tracing::span!(tracing::Level::TRACE, "output");
 
         Ok(Self {
-            tok_embeddings: Embedding::new(tok_embeddings, embedding_length),
+            tok_embeddings,
             layers,
             norm,
             output,
             masks: HashMap::new(),
             span,
             span_output,
+            fixed_batch: None,
         })
+    }
+
+    /// Gather token embedding rows on CPU and copy only those rows to the
+    /// model device, so the full embedding matrix uses no GPU VRAM.
+    fn embed(&self, x: &Tensor) -> Result<Tensor> {
+        let mut out_dims = x.dims().to_vec();
+        let hidden = self.tok_embeddings.dims()[1];
+        out_dims.push(hidden);
+        let ids = x.flatten_all()?.to_vec1::<u32>()?;
+        let ids_t = Tensor::new(ids.as_slice(), &Device::Cpu)?;
+        let rows = self.tok_embeddings.index_select(&ids_t, 0)?;
+        rows.to_device(x.device())?.reshape(out_dims)
     }
 
     fn mask(&mut self, seq_len: usize, index_pos: usize, device: &Device) -> Result<Tensor> {
@@ -300,6 +542,11 @@ impl ModelWeights {
             self.masks.insert((seq_len, kv_len), mask.clone());
             Ok(mask)
         }
+    }
+
+    /// Force every quantized matmul to use a fixed row width.
+    pub fn set_fixed_batch(&mut self, width: Option<usize>) {
+        self.fixed_batch = width;
     }
 
     /// Clear the KV cache across all layers.
@@ -345,7 +592,28 @@ impl ModelWeights {
         Ok(())
     }
 
-    pub fn forward(&mut self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
+    /// Truncate every layer's KV cache to `len` positions. Used after a
+    /// speculative round drops the KV of rejected draft tokens.
+    pub fn truncate_kv(&mut self, len: usize) -> Result<()> {
+        for layer in self.layers.iter_mut() {
+            if let Some((k, v)) = layer.kv_cache.clone() {
+                let cur = k.dims().get(2).copied().unwrap_or(0);
+                if len < cur {
+                    let k = k.narrow(2, 0, len)?.contiguous()?;
+                    let v = v.narrow(2, 0, len)?.contiguous()?;
+                    layer.kv_cache = Some((k, v));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Forward all sequence positions and return logits for every position,
+    /// shape `[batch, seq, vocab]`. Used by the speculative target verify pass
+    /// so K draft tokens are scored in one pass.
+    pub fn forward_all(&mut self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
+        let profile = std::env::var_os("VELOX_PROFILE").is_some();
+        let t_total = std::time::Instant::now();
         let (_b_sz, seq_len) = x.dims2()?;
         let mask = if seq_len == 1 {
             None
@@ -353,25 +621,199 @@ impl ModelWeights {
             Some(self.mask(seq_len, index_pos, x.device())?)
         };
         let _enter = self.span.enter();
-        let mut layer_in = self.tok_embeddings.forward(x)?;
+        let mut layer_in = self.embed(x)?;
         for layer in self.layers.iter_mut() {
             let x = layer_in;
             let residual = &x;
             let x = layer.attention_norm.forward(&x)?;
-            let attn = layer.forward_attn(&x, mask.as_ref(), index_pos)?;
+            let attn = layer.forward_attn(&x, mask.as_ref(), index_pos, self.fixed_batch)?;
+            let x = (attn + residual)?;
+            let _enter = layer.span_mlp.enter();
+            let residual = &x;
+            let x = layer.ffn_norm.forward(&x)?;
+            let x = layer.mlp.forward(&x, self.fixed_batch)?;
+            let x = (x + residual)?;
+            layer_in = x
+        }
+        let t_layers = std::time::Instant::now();
+        if profile {
+            // Sync the async CUDA queue so the layer time is real.
+            let _sync = layer_in
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+        }
+        let layers_ms = t_layers.elapsed().as_secs_f64() * 1000.0;
+        let x = self.norm.forward(&layer_in)?;
+        let _enter = self.span_output.enter();
+        let t_out = std::time::Instant::now();
+        let out = qmm_fixed(&self.output, &x, self.fixed_batch)?;
+        if profile {
+            let _sync = out.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            tracing::info!(
+                "profile_all: seq_len={seq_len} layers_sync_ms={layers_ms:.1} output_sync_ms={:.1} total_ms={:.1}",
+                t_out.elapsed().as_secs_f64() * 1000.0,
+                t_total.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        op_prof_report("forward_all");
+        Ok(out)
+    }
+
+    /// Verify pass whose rows use the same arithmetic as plain single-token
+    /// decode: fixed-width-4 quantized matmuls (the same MMVQ kernel as batch
+    /// 1) and row-by-row attention with `seq_len == 1` shapes.
+    pub fn forward_verify(&mut self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
+        const WIDTH: usize = 4;
+        let (_b_sz, seq_len) = x.dims2()?;
+        let _enter = self.span.enter();
+        let mut layer_in = self.embed(x)?;
+        for layer in self.layers.iter_mut() {
+            let x = layer_in;
+            let residual = &x;
+            let x = layer.attention_norm.forward(&x)?;
+            let attn = layer.forward_attn_verify(&x, index_pos, WIDTH)?;
+            let x = (attn + residual)?;
+            let residual = &x;
+            let x = layer.ffn_norm.forward(&x)?;
+            let x = layer.mlp.forward(&x, Some(WIDTH))?;
+            let x = (x + residual)?;
+            layer_in = x;
+        }
+        let x = self.norm.forward(&layer_in)?;
+        let out = qmm_fixed(&self.output, &x, Some(WIDTH))?;
+        debug_assert_eq!(out.dims3()?.1, seq_len);
+        op_prof_report("forward_verify");
+        Ok(out)
+    }
+
+    pub fn forward(&mut self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
+        let profile = std::env::var_os("VELOX_PROFILE").is_some();
+        let t_total = std::time::Instant::now();
+        let (_b_sz, seq_len) = x.dims2()?;
+        let mask = if seq_len == 1 {
+            None
+        } else {
+            Some(self.mask(seq_len, index_pos, x.device())?)
+        };
+        let _enter = self.span.enter();
+        let t_emb = std::time::Instant::now();
+        let mut layer_in = self.embed(x)?;
+        let emb_us = t_emb.elapsed().as_micros();
+        for layer in self.layers.iter_mut() {
+            let x = layer_in;
+            let residual = &x;
+            let x = layer.attention_norm.forward(&x)?;
+            let attn = layer.forward_attn(&x, mask.as_ref(), index_pos, self.fixed_batch)?;
             let x = (attn + residual)?;
 
             // MLP
             let _enter = layer.span_mlp.enter();
             let residual = &x;
             let x = layer.ffn_norm.forward(&x)?;
-            let x = layer.mlp.forward(&x)?;
+            let x = layer.mlp.forward(&x, self.fixed_batch)?;
             let x = (x + residual)?;
             layer_in = x
         }
         let x = self.norm.forward(&layer_in)?;
-        let x = x.i((.., seq_len - 1, ..))?;
         let _enter = self.span_output.enter();
-        self.output.forward(&x)
+        let t_mm = std::time::Instant::now();
+        let full = op_prof("output", x.device(), || {
+            qmm_fixed(&self.output, &x, self.fixed_batch)
+        })?;
+        op_prof_report("forward");
+        let out = full.i((.., seq_len - 1, ..))?;
+        if profile {
+            // Force the async CUDA queue to finish so the output matmul time is real.
+            let _sync = out.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            tracing::info!(
+                "profile: seq_len={seq_len} embedding_us={emb_us} output_mm_ms={:.2} forward_ms={:.2}",
+                t_mm.elapsed().as_secs_f64() * 1000.0,
+                t_total.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        Ok(out)
+    }
+
+    /// Hidden width of the model (embedding row length).
+    pub fn hidden_size(&self) -> usize {
+        self.tok_embeddings.dims()[1]
+    }
+
+    /// Allocate fixed KV buffers of length `bucket` for graph decode.
+    pub fn init_graph_kv(&mut self, bucket: usize, device: &Device) -> Result<()> {
+        for layer in self.layers.iter_mut() {
+            let k = Tensor::zeros((1, layer.n_kv_head, bucket, layer.head_dim), DType::F32, device)?;
+            let v = Tensor::zeros((1, layer.n_kv_head, bucket, layer.head_dim), DType::F32, device)?;
+            layer.kv_cache = Some((k, v));
+        }
+        self.masks.clear();
+        Ok(())
+    }
+
+    /// Graph-safe decode step: `emb` is `[1, 1, hidden]` and `pos` is `[1]` U32
+    /// on the model device. Writes K/V at `pos`, attends over the fixed buffer,
+    /// advances `pos` on device, and returns logits `[1, 1, vocab]`.
+    pub fn graph_forward(
+        &mut self,
+        emb: &Tensor,
+        pos: &Tensor,
+        bucket: usize,
+    ) -> Result<Tensor> {
+        let mut layer_in = emb.clone();
+        for layer in self.layers.iter_mut() {
+            let x = layer_in;
+            let residual = &x;
+            let x = layer.attention_norm.forward(&x)?;
+            let attn = layer.forward_attn_graph(&x, pos, bucket)?;
+            let x = (attn + residual)?;
+            let residual = &x;
+            let x = layer.ffn_norm.forward(&x)?;
+            let x = layer.mlp.forward(&x, None)?;
+            let x = (x + residual)?;
+            layer_in = x;
+        }
+        let x = self.norm.forward(&layer_in)?;
+        let out = qmm_fixed(&self.output, &x, None)?;
+        let next = pos.add(&pos.ones_like()?)?;
+        let zeros = pos.zeros_like()?;
+        pos.scatter_set(&zeros, &next, 0)?;
+        Ok(out)
+    }
+
+    /// Allocate fixed graph I/O buffers: logits output `[1, 1, vocab]` and a
+    /// zero index tensor used to copy into it inside the graph.
+    pub fn alloc_graph_io(&self, device: &Device) -> Result<(Tensor, Tensor)> {
+        let vocab = self.tok_embeddings.dims()[0];
+        let out = Tensor::zeros((1, 1, vocab), DType::F32, device)?;
+        let idx = Tensor::zeros((1, 1, vocab), DType::U32, device)?;
+        Ok((out, idx))
+    }
+
+    /// Graph-safe decode step that copies its logits into the caller's fixed
+    /// output buffer, so the temporary graph logits tensor is freed inside the
+    /// graph and no allocation remains unfreed at launch.
+    pub fn graph_forward_into(
+        &mut self,
+        emb: &Tensor,
+        pos: &Tensor,
+        bucket: usize,
+        out: &Tensor,
+        zero_idx: &Tensor,
+    ) -> Result<()> {
+        let logits = self.graph_forward(emb, pos, bucket)?;
+        out.scatter_set(zero_idx, &logits, 0)?;
+        Ok(())
+    }
+
+    /// Copy one token's embedding into a fixed device slot `[1, 1, hidden]`.
+    pub fn set_embedding_slot(&self, token_id: u32, slot: &Tensor) -> Result<()> {
+        let ids = Tensor::new(&[token_id], &Device::Cpu)?;
+        let row = self.tok_embeddings.index_select(&ids, 0)?;
+        let dev = slot.device();
+        let src = row.to_device(dev)?.reshape(slot.dims())?;
+        let zeros = Tensor::zeros(slot.dims(), DType::U32, dev)?;
+        slot.scatter_set(&zeros, &src, 0)?;
+        Ok(())
     }
 }

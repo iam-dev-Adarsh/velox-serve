@@ -21,6 +21,7 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
+async-trait = "0.1"
 clap = { workspace = true }
 tokenizers = "0.22.2"
 

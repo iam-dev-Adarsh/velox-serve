@@ -10,10 +10,12 @@
 //! priority sequence (least recently stepped first on ties): its blocks are
 //! freed and it goes back to the head of the waiting queue to resume later.
 
+use async_trait::async_trait;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
+use velox_common::ChatMessage;
 
 /// Manual limit: max concurrent sequences.
 pub const MAX_RUNNING: usize = 16;
@@ -26,23 +28,37 @@ fn blocks_for(tokens: usize) -> usize {
     tokens.div_ceil(BLOCK_TOKENS)
 }
 
-/// One sequence the scheduler advances one token at a time.
+/// One sequence the scheduler advances one token at a time. A real candle
+/// sequence owns its KV state on the engine worker under its own id.
+#[async_trait]
 pub trait Sequence: Send {
     /// Tokens currently held in the context (prompt + generated so far).
     fn context_tokens(&self) -> usize;
-    /// Produce the next token text. None when the sequence is finished.
-    fn next_token(&mut self) -> Option<String>;
+    /// Produce the next token text. Ok(None) when the sequence is finished.
+    async fn next_token(&mut self) -> Result<Option<String>, String>;
+    /// Free this sequence's KV state at once (finish, cancel, disconnect).
+    fn release(&mut self) {}
+    /// Drop KV state but keep enough state to resume after preemption.
+    fn preempt(&mut self) {
+        self.release();
+    }
 }
 
 /// Creates sequences from a prompt (a real model or a deterministic fake).
 pub trait SequenceModel: Send + 'static {
-    fn start(&mut self, prompt: &str, max_tokens: usize) -> Box<dyn Sequence>;
+    fn start(
+        &mut self,
+        prompt: &str,
+        messages: &[ChatMessage],
+        max_tokens: usize,
+    ) -> Result<Box<dyn Sequence>, String>;
 }
 
 pub enum SchedulerCommand {
     Submit {
         id: u64,
         prompt: String,
+        messages: Vec<ChatMessage>,
         max_tokens: usize,
         /// Larger value = more important. The lowest priority sequence is
         /// preempted first.
@@ -234,12 +250,20 @@ impl Scheduler {
             SchedulerCommand::Submit {
                 id,
                 prompt,
+                messages,
                 max_tokens,
                 priority,
                 reply,
             } => {
                 let max_tokens = max_tokens.max(1);
-                let mut seq = self.model.start(&prompt, max_tokens);
+                let mut seq = match self.model.start(&prompt, &messages, max_tokens) {
+                    Ok(seq) => seq,
+                    Err(err) => {
+                        self.rejected_total += 1;
+                        let _ = reply.try_send(SeqEvent::Error(err));
+                        return;
+                    }
+                };
                 let context = seq.context_tokens();
 
                 // Clean rejection: over the context limit or larger than the pool.
@@ -278,10 +302,13 @@ impl Scheduler {
     /// pool immediately (used for client disconnect and explicit cancel).
     fn cancel(&mut self, id: u64) {
         if let Some(pos) = self.waiting.iter().position(|w| w.id == id) {
-            self.waiting.remove(pos);
+            if let Some(mut w) = self.waiting.remove(pos) {
+                w.seq.release();
+            }
         }
         if let Some(pos) = self.running.iter().position(|r| r.id == id) {
-            let r = self.running.remove(pos);
+            let mut r = self.running.remove(pos);
+            r.seq.release();
             self.free_blocks += r.blocks;
         }
     }
@@ -363,11 +390,11 @@ impl Scheduler {
                 }
             }
 
-            let token = self.running[i].seq.next_token();
+            let token = self.running[i].seq.next_token().await;
             self.running[i].last_step = self.tick;
 
             match token {
-                Some(text) => {
+                Ok(Some(text)) => {
                     self.running[i].produced += 1;
                     let produced = self.running[i].produced;
                     let max_tokens = self.running[i].max_tokens;
@@ -382,9 +409,14 @@ impl Scheduler {
                         i += 1;
                     }
                 }
-                None => {
+                Ok(None) => {
                     let reply = self.running[i].reply.clone();
                     let _ = reply.send(SeqEvent::Done).await;
+                    self.finish_running(i);
+                }
+                Err(err) => {
+                    let reply = self.running[i].reply.clone();
+                    let _ = reply.send(SeqEvent::Error(err)).await;
                     self.finish_running(i);
                 }
             }
@@ -393,7 +425,8 @@ impl Scheduler {
 
     /// Remove a finished sequence at once and return its blocks to the pool.
     fn finish_running(&mut self, idx: usize) {
-        let r = self.running.remove(idx);
+        let mut r = self.running.remove(idx);
+        r.seq.release();
         self.free_blocks += r.blocks;
         self.finished_total += 1;
     }
@@ -440,7 +473,8 @@ impl Scheduler {
     /// Stop one running sequence's scheduling, free its blocks and put it at
     /// the head of the waiting queue so it resumes later.
     fn preempt_index(&mut self, idx: usize) {
-        let r = self.running.remove(idx);
+        let mut r = self.running.remove(idx);
+        r.seq.preempt();
         self.free_blocks += r.blocks;
         self.preemptions += 1;
         self.waiting.push_front(Waiting {
@@ -508,12 +542,8 @@ struct FakeSeq {
     max_tokens: usize,
 }
 
-impl Sequence for FakeSeq {
-    fn context_tokens(&self) -> usize {
-        self.context
-    }
-
-    fn next_token(&mut self) -> Option<String> {
+impl FakeSeq {
+    fn sync_next(&mut self) -> Option<String> {
         if self.produced >= self.max_tokens {
             return None;
         }
@@ -524,15 +554,96 @@ impl Sequence for FakeSeq {
     }
 }
 
+#[async_trait]
+impl Sequence for FakeSeq {
+    fn context_tokens(&self) -> usize {
+        self.context
+    }
+
+    async fn next_token(&mut self) -> Result<Option<String>, String> {
+        Ok(self.sync_next())
+    }
+}
+
 impl SequenceModel for FakeSeqModel {
-    fn start(&mut self, prompt: &str, max_tokens: usize) -> Box<dyn Sequence> {
+    fn start(
+        &mut self,
+        prompt: &str,
+        _messages: &[ChatMessage],
+        max_tokens: usize,
+    ) -> Result<Box<dyn Sequence>, String> {
         // Prompt words plus the ChatML wrapper tokens.
         let prompt_tokens = prompt.split_whitespace().count().max(1) + 5;
-        Box::new(FakeSeq {
+        Ok(Box::new(FakeSeq {
             context: prompt_tokens,
             produced: 0,
             max_tokens,
-        })
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real candle engine behind the scheduler. Every sequence gets its own KV
+// state (forked weights with a private KV cache) on the engine worker thread.
+// ---------------------------------------------------------------------------
+
+pub struct GgufSeqModel {
+    shared: Arc<velox_engine::GgufInner>,
+    draft_k: usize,
+}
+
+impl GgufSeqModel {
+    pub fn new(shared: Arc<velox_engine::GgufInner>, draft_k: usize) -> Self {
+        Self { shared, draft_k }
+    }
+}
+
+impl SequenceModel for GgufSeqModel {
+    fn start(
+        &mut self,
+        prompt: &str,
+        messages: &[ChatMessage],
+        max_tokens: usize,
+    ) -> Result<Box<dyn Sequence>, String> {
+        let msgs: Vec<ChatMessage> = if messages.is_empty() {
+            vec![ChatMessage {
+                role: "user".to_string(),
+                content: prompt.to_string(),
+            }]
+        } else {
+            messages.to_vec()
+        };
+        let seq = velox_engine::GgufSequence::new(
+            self.shared.clone(),
+            &msgs,
+            max_tokens,
+            self.draft_k,
+        )
+        .map_err(|e| format!("engine start failed: {e}"))?;
+        Ok(Box::new(RealSeq { seq }))
+    }
+}
+
+struct RealSeq {
+    seq: velox_engine::GgufSequence,
+}
+
+#[async_trait]
+impl Sequence for RealSeq {
+    fn context_tokens(&self) -> usize {
+        self.seq.context_tokens()
+    }
+
+    async fn next_token(&mut self) -> Result<Option<String>, String> {
+        self.seq.next_token().await.map_err(|e| e.to_string())
+    }
+
+    fn release(&mut self) {
+        self.seq.release();
+    }
+
+    fn preempt(&mut self) {
+        self.seq.preempt();
     }
 }
 
@@ -566,6 +677,7 @@ mod tests {
         tx.send(SchedulerCommand::Submit {
             id,
             prompt: prompt.to_string(),
+            messages: Vec::new(),
             max_tokens,
             priority,
             reply: reply_tx,
@@ -628,6 +740,7 @@ mod tests {
             sched.handle_command(SchedulerCommand::Submit {
                 id: i + 1,
                 prompt: "one two three four five".to_string(),
+                messages: Vec::new(),
                 max_tokens: 20,
                 priority: 1,
                 reply: reply_tx,
@@ -676,6 +789,7 @@ mod tests {
         sched.handle_command(SchedulerCommand::Submit {
             id: 1,
             prompt: "a b c".to_string(),
+            messages: Vec::new(),
             max_tokens: 100,
             priority: 1,
             reply: r1,
@@ -687,7 +801,7 @@ mod tests {
 
         // Running sequence using 3 blocks: cancel frees them immediately.
         let mut model = FakeSeqModel;
-        let seq = model.start("a b c", 1000);
+        let seq = model.start("a b c", &[], 1000).unwrap();
         let (r2, _rx2) = mpsc::channel(4);
         sched.running.push(Running {
             id: 2,
@@ -865,6 +979,311 @@ mod tests {
         assert_eq!(snap.waiting, 0);
         assert_eq!(snap.running, 0);
         assert_eq!(snap.free_blocks, snap.total_blocks);
+        drop(tx);
+        handle.await.unwrap();
+    }
+
+    // ------------------------------------------------------------------
+    // Scheduler-level KV isolation and release hooks. The tracked model
+    // keeps one KV vector per sequence (like the real forked candle model)
+    // and records release/preempt calls.
+    // ------------------------------------------------------------------
+
+    use async_trait::async_trait;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct TrackedShared {
+        next_id: AtomicU64,
+        active: Mutex<Vec<u64>>,
+        released: Mutex<Vec<u64>>,
+        preempted: Mutex<Vec<u64>>,
+        kv_tokens: Mutex<Vec<(u64, u32)>>,
+    }
+
+    fn tracked_prompt(prompt: &str) -> Vec<u32> {
+        prompt
+            .split_whitespace()
+            .map(|w| {
+                w.bytes()
+                    .fold(1u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32))
+            })
+            .collect()
+    }
+
+    fn tracked_tokens(prompt: &str, max_tokens: usize) -> Vec<String> {
+        let mut kv = tracked_prompt(prompt);
+        let mut out = Vec::with_capacity(max_tokens);
+        for _ in 0..max_tokens {
+            let last = *kv.last().unwrap_or(&1);
+            let tok = (last.wrapping_mul(3).wrapping_add(7) % 1000) + 1;
+            kv.push(tok);
+            out.push(format!("{tok} "));
+        }
+        out
+    }
+
+    struct TrackedModel {
+        shared: Arc<TrackedShared>,
+    }
+
+    struct TrackedSeq {
+        id: u64,
+        shared: Arc<TrackedShared>,
+        prompt: Vec<u32>,
+        kv: Vec<u32>,
+        emitted: Vec<u32>,
+        produced: usize,
+        max_tokens: usize,
+    }
+
+    impl TrackedSeq {
+        fn drop_kv(&mut self) {
+            self.shared.active.lock().unwrap().retain(|x| *x != self.id);
+            if let Ok(mut kv) = self.shared.kv_tokens.lock() {
+                kv.retain(|(id, _)| *id != self.id);
+            }
+            self.kv.clear();
+        }
+    }
+
+    #[async_trait]
+    impl Sequence for TrackedSeq {
+        fn context_tokens(&self) -> usize {
+            self.prompt.len() + self.emitted.len()
+        }
+
+        async fn next_token(&mut self) -> Result<Option<String>, String> {
+            if self.produced >= self.max_tokens {
+                return Ok(None);
+            }
+            if self.kv.is_empty() {
+                // Fresh sequence or resume after preemption: re-prefill the
+                // full context (prompt + already emitted tokens) from scratch.
+                self.kv = self.prompt.clone();
+                self.kv.extend_from_slice(&self.emitted);
+            }
+            let last = *self.kv.last().unwrap_or(&1);
+            let tok = (last.wrapping_mul(3).wrapping_add(7) % 1000) + 1;
+            self.kv.push(tok);
+            self.emitted.push(tok);
+            self.produced += 1;
+            self.shared.kv_tokens.lock().unwrap().push((self.id, tok));
+            Ok(Some(format!("{tok} ")))
+        }
+
+        fn release(&mut self) {
+            self.shared.released.lock().unwrap().push(self.id);
+            self.drop_kv();
+        }
+
+        fn preempt(&mut self) {
+            self.shared.preempted.lock().unwrap().push(self.id);
+            self.drop_kv();
+        }
+    }
+
+    impl SequenceModel for TrackedModel {
+        fn start(
+            &mut self,
+            prompt: &str,
+            _messages: &[ChatMessage],
+            max_tokens: usize,
+        ) -> Result<Box<dyn Sequence>, String> {
+            let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+            let prompt = tracked_prompt(prompt);
+            self.shared.active.lock().unwrap().push(id);
+            let kv = prompt.clone();
+            Ok(Box::new(TrackedSeq {
+                id,
+                shared: self.shared.clone(),
+                prompt,
+                kv,
+                emitted: Vec::new(),
+                produced: 0,
+                max_tokens,
+            }))
+        }
+    }
+
+    fn spawn_tracked(
+        cfg: SchedulerConfig,
+        shared: Arc<TrackedShared>,
+    ) -> (
+        mpsc::Sender<SchedulerCommand>,
+        Arc<SchedulerMetrics>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (tx, rx) = mpsc::channel(64);
+        let metrics = Arc::new(SchedulerMetrics::default());
+        let scheduler = Scheduler::new(
+            cfg,
+            rx,
+            Box::new(TrackedModel {
+                shared: shared.clone(),
+            }),
+            metrics.clone(),
+        );
+        let handle = tokio::spawn(scheduler.run());
+        (tx, metrics, handle)
+    }
+
+    #[tokio::test]
+    async fn concurrent_sequences_keep_isolated_kv_state() {
+        let shared = Arc::new(TrackedShared::default());
+        let (tx, rx) = mpsc::channel(64);
+        let metrics = Arc::new(SchedulerMetrics::default());
+        let mut sched = Scheduler::new(
+            SchedulerConfig::default(),
+            rx,
+            Box::new(TrackedModel {
+                shared: shared.clone(),
+            }),
+            metrics,
+        );
+        let (reply_a, mut rx_a) = mpsc::channel(64);
+        let (reply_b, mut rx_b) = mpsc::channel(64);
+        sched.handle_command(SchedulerCommand::Submit {
+            id: 1,
+            prompt: "alpha alpha".to_string(),
+            messages: Vec::new(),
+            max_tokens: 5,
+            priority: 1,
+            reply: reply_a,
+        });
+        sched.handle_command(SchedulerCommand::Submit {
+            id: 2,
+            prompt: "zeta zeta".to_string(),
+            messages: Vec::new(),
+            max_tokens: 5,
+            priority: 1,
+            reply: reply_b,
+        });
+        // One iteration advances both sequences: they run together.
+        sched.iteration().await;
+        assert_eq!(sched.running.len(), 2);
+        assert_eq!(sched.running[0].produced, 1);
+        assert_eq!(sched.running[1].produced, 1);
+        let mut guard = 0;
+        while !sched.running.is_empty() || !sched.waiting.is_empty() {
+            sched.iteration().await;
+            guard += 1;
+            assert!(guard < 100);
+        }
+        assert_eq!(sched.free_blocks, sched.config.total_blocks);
+        let mut tokens_a = Vec::new();
+        while let Some(ev) = rx_a.recv().await {
+            match ev {
+                SeqEvent::Token(t) => tokens_a.push(t),
+                SeqEvent::Done => break,
+                SeqEvent::Error(e) => panic!("unexpected error: {e}"),
+            }
+        }
+        let mut tokens_b = Vec::new();
+        while let Some(ev) = rx_b.recv().await {
+            match ev {
+                SeqEvent::Token(t) => tokens_b.push(t),
+                SeqEvent::Done => break,
+                SeqEvent::Error(e) => panic!("unexpected error: {e}"),
+            }
+        }
+        assert_eq!(tokens_a, tracked_tokens("alpha alpha", 5));
+        assert_eq!(tokens_b, tracked_tokens("zeta zeta", 5));
+        assert_ne!(tokens_a, tokens_b);
+        assert!(shared.active.lock().unwrap().is_empty());
+        assert_eq!(shared.released.lock().unwrap().len(), 2);
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn finish_cancel_disconnect_and_preempt_release_kv_blocks() {
+        // finish: blocks and KV released on completion.
+        let shared = Arc::new(TrackedShared::default());
+        let (tx, metrics, handle) = spawn_tracked(SchedulerConfig::default(), shared.clone());
+        let rx = submit(&tx, "alpha alpha", 3, 1).await;
+        let (tokens, err) = collect(rx).await;
+        assert!(err.is_none());
+        assert_eq!(tokens, tracked_tokens("alpha alpha", 3));
+        let end = wait_for(&metrics, |s| s.running == 0).await;
+        assert_eq!(end.free_blocks, end.total_blocks);
+        assert_eq!(shared.released.lock().unwrap().len(), 1);
+        assert!(shared.active.lock().unwrap().is_empty());
+
+        drop(tx);
+        handle.await.unwrap();
+
+        // cancel: explicit Cancel frees the running sequence's blocks.
+        let shared = Arc::new(TrackedShared::default());
+        let (tx, rx) = mpsc::channel(64);
+        let metrics = Arc::new(SchedulerMetrics::default());
+        let mut sched = Scheduler::new(
+            SchedulerConfig::default(),
+            rx,
+            Box::new(TrackedModel {
+                shared: shared.clone(),
+            }),
+            metrics.clone(),
+        );
+        let (reply, _reply_rx) = mpsc::channel(64);
+        sched.handle_command(SchedulerCommand::Submit {
+            id: 7,
+            prompt: "alpha alpha".to_string(),
+            messages: Vec::new(),
+            max_tokens: 100,
+            priority: 1,
+            reply,
+        });
+        sched.iteration().await;
+        assert_eq!(sched.running.len(), 1);
+        assert!(sched.free_blocks < sched.config.total_blocks);
+        sched.handle_command(SchedulerCommand::Cancel { id: 7 });
+        assert!(sched.running.is_empty());
+        assert_eq!(sched.free_blocks, sched.config.total_blocks);
+        assert_eq!(
+            *shared.released.lock().unwrap(),
+            vec![shared.next_id.load(Ordering::Relaxed)]
+        );
+        assert!(shared.active.lock().unwrap().is_empty());
+        drop(tx);
+
+        // disconnect: dropped client receiver frees blocks within one iteration.
+        let shared = Arc::new(TrackedShared::default());
+        let (tx, metrics, handle) = spawn_tracked(SchedulerConfig::default(), shared.clone());
+        let reply = submit(&tx, "alpha alpha", 1000, 1).await;
+        let running = wait_for(&metrics, |s| s.running == 1).await;
+        assert_eq!(running.running, 1);
+        assert!(running.free_blocks < running.total_blocks);
+        drop(reply);
+        let after = wait_for(&metrics, |s| s.running == 0).await;
+        assert_eq!(after.free_blocks, after.total_blocks);
+        assert_eq!(shared.released.lock().unwrap().len(), 1);
+        assert!(shared.active.lock().unwrap().is_empty());
+        drop(tx);
+        handle.await.unwrap();
+
+        // preempt: a full pool preempts the low-priority sequence (its KV is
+        // dropped and re-prefilled on resume) and both finish cleanly.
+        let shared = Arc::new(TrackedShared::default());
+        let cfg = SchedulerConfig {
+            max_running: MAX_RUNNING,
+            max_context: MAX_CONTEXT,
+            total_blocks: 3,
+            preempt_threshold: 1,
+        };
+        let (tx, metrics, handle) = spawn_tracked(cfg, shared.clone());
+        let high = submit(&tx, "alpha alpha alpha", 40, 10).await;
+        let low = submit(&tx, "zeta zeta zeta", 20, 1).await;
+        let (low_tokens, low_err) = collect(low).await;
+        assert!(low_err.is_none());
+        assert_eq!(low_tokens, tracked_tokens("zeta zeta zeta", 20));
+        let (high_tokens, high_err) = collect(high).await;
+        assert!(high_err.is_none());
+        assert_eq!(high_tokens, tracked_tokens("alpha alpha alpha", 40));
+        let end = wait_for(&metrics, |s| s.running == 0 && s.waiting == 0).await;
+        assert!(end.preemptions >= 1);
+        assert!(!shared.preempted.lock().unwrap().is_empty());
+        assert_eq!(end.free_blocks, end.total_blocks);
+        assert!(shared.active.lock().unwrap().is_empty());
         drop(tx);
         handle.await.unwrap();
     }

@@ -117,13 +117,12 @@ pub fn resolved_max_tokens(req: &ChatCompletionRequest) -> usize {
     req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS).max(1)
 }
 
-/// Count prompt tokens. The scheduler path uses the FakeSeqModel convention
-/// (words + 5 wrapper tokens). The real model path uses the tokenizer when it
-/// is available, with a word-count fallback.
+/// Count prompt tokens. The fake engine path (no tokenizer) uses the
+/// FakeSeqModel convention (words + 5 wrapper tokens). The real model path
+/// uses the tokenizer when it is available, with a word-count fallback.
 pub fn prompt_token_count(
     req: &ChatCompletionRequest,
     tokenizer: Option<&tokenizers::Tokenizer>,
-    scheduler_path: bool,
 ) -> usize {
     let joined = req
         .messages
@@ -131,7 +130,7 @@ pub fn prompt_token_count(
         .map(|m| m.content.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    if scheduler_path || tokenizer.is_none() {
+    if tokenizer.is_none() {
         return joined.split_whitespace().count().max(1) + 5;
     }
     let tok = tokenizer.expect("tokenizer checked above");

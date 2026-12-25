@@ -370,6 +370,7 @@ impl LayerWeights {
     }
 }
 
+#[derive(Clone)]
 pub struct ModelWeights {
     /// F32 embedding matrix kept on CPU to save GPU VRAM. Rows are gathered
     /// on the host and the small result is copied to the model device.
@@ -547,6 +548,31 @@ impl ModelWeights {
     /// Force every quantized matmul to use a fixed row width.
     pub fn set_fixed_batch(&mut self, width: Option<usize>) {
         self.fixed_batch = width;
+    }
+
+    /// Clone the model weights, sharing all parameter tensors (cheap Arc
+    /// clones) but with an empty, independent KV cache. One fork per running
+    /// sequence gives every sequence its own KV state without copying weights.
+    pub fn fork_empty_kv(&self) -> Result<Self> {
+        let mut layers = self.layers.clone();
+        for layer in layers.iter_mut() {
+            layer.kv_cache = None;
+        }
+        Ok(Self {
+            tok_embeddings: self.tok_embeddings.clone(),
+            layers,
+            norm: self.norm.clone(),
+            output: self.output.clone(),
+            masks: HashMap::new(),
+            span: self.span.clone(),
+            span_output: self.span_output.clone(),
+            fixed_batch: self.fixed_batch,
+        })
+    }
+
+    /// Drop cached attention masks (only needed during multi-token prefill).
+    pub fn clear_masks(&mut self) {
+        self.masks.clear();
     }
 
     /// Clear the KV cache across all layers.
@@ -815,5 +841,137 @@ impl ModelWeights {
         let zeros = Tensor::zeros(slot.dims(), DType::U32, dev)?;
         slot.scatter_set(&zeros, &src, 0)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::quantized::{gguf_file, GgmlDType, QTensor};
+
+    fn q(t: &Tensor) -> QTensor {
+        QTensor::quantize(t, GgmlDType::F32).unwrap()
+    }
+
+    /// Build a one-layer tiny Qwen2 GGUF in memory and load it through the real
+    /// `ModelWeights::from_gguf` path, so the per-sequence KV fork is tested on
+    /// the actual forward code.
+    fn tiny_model() -> ModelWeights {
+        let dev = Device::Cpu;
+        let vocab = 16usize;
+        let hidden = 8usize;
+        let inter = 16usize;
+        let ctx = 32usize;
+        let r = |a: usize, b: usize| Tensor::randn(0f32, 0.02, (a, b), &dev).unwrap();
+        let ones = |n: usize| Tensor::ones(n, DType::F32, &dev).unwrap();
+        let zeros = |n: usize| Tensor::zeros(n, DType::F32, &dev).unwrap();
+        let mut tensors: Vec<(String, QTensor)> = Vec::new();
+        tensors.push(("token_embd.weight".into(), q(&r(vocab, hidden))));
+        tensors.push(("output_norm.weight".into(), q(&ones(hidden))));
+        tensors.push(("output.weight".into(), q(&r(vocab, hidden))));
+        tensors.push(("blk.0.attn_q.weight".into(), q(&r(hidden, hidden))));
+        tensors.push(("blk.0.attn_k.weight".into(), q(&r(hidden, hidden))));
+        tensors.push(("blk.0.attn_v.weight".into(), q(&r(hidden, hidden))));
+        tensors.push(("blk.0.attn_output.weight".into(), q(&r(hidden, hidden))));
+        tensors.push(("blk.0.attn_q.bias".into(), q(&zeros(hidden))));
+        tensors.push(("blk.0.attn_k.bias".into(), q(&zeros(hidden))));
+        tensors.push(("blk.0.attn_v.bias".into(), q(&zeros(hidden))));
+        tensors.push(("blk.0.attn_norm.weight".into(), q(&ones(hidden))));
+        tensors.push(("blk.0.ffn_norm.weight".into(), q(&ones(hidden))));
+        tensors.push(("blk.0.ffn_gate.weight".into(), q(&r(inter, hidden))));
+        tensors.push(("blk.0.ffn_down.weight".into(), q(&r(hidden, inter))));
+        tensors.push(("blk.0.ffn_up.weight".into(), q(&r(inter, hidden))));
+        let metadata: Vec<(&str, gguf_file::Value)> = vec![
+            ("qwen2.attention.head_count", gguf_file::Value::U32(1)),
+            ("qwen2.attention.head_count_kv", gguf_file::Value::U32(1)),
+            ("qwen2.embedding_length", gguf_file::Value::U32(hidden as u32)),
+            ("qwen2.context_length", gguf_file::Value::U32(ctx as u32)),
+            ("qwen2.block_count", gguf_file::Value::U32(1)),
+            (
+                "qwen2.attention.layer_norm_rms_epsilon",
+                gguf_file::Value::F32(1e-5),
+            ),
+            ("qwen2.rope.freq_base", gguf_file::Value::F32(10000.0)),
+        ];
+        let meta_refs: Vec<(&str, &gguf_file::Value)> =
+            metadata.iter().map(|(k, v)| (*k, v)).collect();
+        let tensor_refs: Vec<(&str, &QTensor)> = tensors
+            .iter()
+            .map(|(name, t)| (name.as_str(), t))
+            .collect();
+        let mut cursor = std::io::Cursor::new(Vec::<u8>::new());
+        gguf_file::write(&mut cursor, &meta_refs, &tensor_refs).unwrap();
+        cursor.set_position(0);
+        let content = gguf_file::Content::read(&mut cursor).unwrap();
+        ModelWeights::from_gguf(content, &mut cursor, &dev).unwrap()
+    }
+
+    fn logits(model: &mut ModelWeights, tokens: &[u32], pos: usize) -> Vec<f32> {
+        let input = Tensor::new(tokens, &Device::Cpu)
+            .unwrap()
+            .unsqueeze(0)
+            .unwrap();
+        model
+            .forward(&input, pos)
+            .unwrap()
+            .squeeze(0)
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+    }
+
+    #[test]
+    fn forked_kv_states_are_isolated_per_sequence() {
+        let base = tiny_model();
+        let mut a = base.fork_empty_kv().unwrap();
+        let mut b = base.fork_empty_kv().unwrap();
+        assert!(a.kv_cache_layers().is_none());
+        assert!(b.kv_cache_layers().is_none());
+
+        // Two sequences prefill different prompts at position 0.
+        let a_first = logits(&mut a, &[1, 2, 3], 0);
+        let b_first = logits(&mut b, &[4, 5], 0);
+        assert_eq!(a.kv_len(), 3);
+        assert_eq!(b.kv_len(), 2);
+
+        // Decode interleaved: a's step must not touch b's KV or b's logits.
+        let a_next = logits(&mut a, &[6], 3);
+        assert_eq!(a.kv_len(), 4);
+        assert_eq!(b.kv_len(), 2);
+        let b_next = logits(&mut b, &[7], 2);
+        assert_eq!(b.kv_len(), 3);
+
+        // A fresh fork (weights shared, empty KV) reproduces the same
+        // sequence results: weights are shared, KV is per sequence.
+        let mut a_ref = base.fork_empty_kv().unwrap();
+        let a_ref_first = logits(&mut a_ref, &[1, 2, 3], 0);
+        let a_ref_next = logits(&mut a_ref, &[6], 3);
+        assert_eq!(a_first, a_ref_first);
+        assert_eq!(a_next, a_ref_next);
+
+        let mut b_ref = base.fork_empty_kv().unwrap();
+        let b_ref_first = logits(&mut b_ref, &[4, 5], 0);
+        let b_ref_next = logits(&mut b_ref, &[7], 2);
+        assert_eq!(b_first, b_ref_first);
+        assert_eq!(b_next, b_ref_next);
+
+        // Truncating one sequence's KV leaves the other unchanged.
+        let before_b = b.kv_cache_layers().unwrap();
+        a.truncate_kv(2).unwrap();
+        assert_eq!(a.kv_len(), 2);
+        assert_eq!(b.kv_len(), 3);
+        let after_b = b.kv_cache_layers().unwrap();
+        for ((bk0, bv0), (bk1, bv1)) in before_b.iter().zip(after_b.iter()) {
+            assert_eq!(
+                bk0.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                bk1.flatten_all().unwrap().to_vec1::<f32>().unwrap()
+            );
+            assert_eq!(
+                bv0.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                bv1.flatten_all().unwrap().to_vec1::<f32>().unwrap()
+            );
+        }
     }
 }

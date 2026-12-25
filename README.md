@@ -4,8 +4,8 @@ Rust inference server with a CUDA-graph speculative draft decoder, an OpenAI-com
 
 ## Layout
 
-- `crates/server/` — axum server: OpenAI-compatible chat completions (SSE and non-stream), per-tenant Bearer auth, Redis or in-process token buckets, Prometheus metrics, the continuous batching scheduler and its FakeEngine path.
-- `crates/engine/` — engine trait, GGUF Qwen2 model with CUDA graph draft decode, speculative decoding and the KV block pool. The CUDA build is opt-in.
+- `crates/server/` — axum server: OpenAI-compatible chat completions (SSE and non-stream), per-tenant Bearer auth, Redis or in-process token buckets, Prometheus metrics, and the continuous batching scheduler (drives both the real GGUF engine and FakeEngine).
+- `crates/engine/` — GGUF Qwen2 model with CUDA graph draft decode, speculative decoding, per-sequence KV state and the KV block pool. The CUDA build is opt-in.
 - `crates/common/` — shared request/response types used by the server and the bench.
 - `crates/bench/` — a small CLI that hits `/v1/chat/completions` and counts streamed tokens.
 - `ui/` — Next.js dashboard for the RTX 3050 Ti replay mode.
@@ -26,6 +26,15 @@ Target model: Qwen2.5-3B-Instruct Q4_K_M on an RTX 3050 Ti (4 GB). Draft model: 
 - Lookahead K is capped at 3 (`--draft-tokens`, default 3) so the verify batch fits in one quantized matmul pass.
 - The draft decode step runs from a captured CUDA graph. Captures happen only when the KV bucket grows (32, 64, 128, 256, 512); the graph is reused across requests.
 - A 300-token prompt ran at 28.3 tok/s with the same setup; VRAM grew to 2.42 GB at the 512-token bucket.
+
+## Measured results (step 6: real path through the scheduler)
+
+The real GGUF engine now runs one sequence per KV state behind the continuous batching scheduler. Each sequence gets its own forked KV cache (shared weight tensors, empty KV) on the worker thread; target and draft KV live on the GPU. KV blocks come from the 16-token block pool and radix prefix cache, and are freed on finish, cancel, disconnect or preemption.
+
+- On the RTX 3050 Ti (4 GB): 16 concurrent `POST /v1/chat/completions` requests with different prompts all finished coherently (`16/16`), peak `active_sequences` = 16, no OOM. VRAM was 2.33 GB after model load, 2.55 GB peak observed during load (`nvidia-smi`), and 2.42-2.46 GB during draft graph captures.
+- KV block budget after load: 646 blocks (10336 tokens, target + draft per-token KV); `kv_blocks_in_use` returned to 0 and `kv_blocks_free` to 646 after every run. A cancelled/disconnected stream freed its blocks within one scheduler iteration.
+- Greedy parity: **20/20** prompts still give exact same token IDs as plain 3B greedy decode with the 0.5B draft and CUDA graph draft.
+- Full-length (2048-token) sequences need about 128 blocks each, so the KV budget allows about 5 full-length sequences at once; shorter requests fit all 16 slots. The pool size and preemption decide when 16 long requests cannot all run at once.
 
 ## Build and test
 
@@ -145,7 +154,7 @@ Each request resolves to its tenant id, which scopes the rate limit bucket and t
 - With `VELOX_REDIS_URL` set (for example `redis://127.0.0.1:6379`), the bucket is updated by one atomic Lua script, so it works across processes. If Redis is unreachable at startup, the server logs one warning and uses an in-process bucket per tenant.
 - Over the limit returns 429 with `Retry-After` and increments `rate_limited_total`.
 - `max_context` is 2048 tokens: prompt tokens plus `max_tokens` above 2048 is rejected with 400.
-- `max_concurrent_seqs` is 16 across the server. Extra requests wait in the queue; a 17th sequence does not start until a slot frees.
+- `max_concurrent_seqs` is 16 across the server. Extra requests wait in the queue; a 17th sequence does not start until a slot frees. The KV block pool can limit running sequences below 16 on small GPUs and preempts the lowest-priority sequence when the pool is tight; `/metrics` reports the real `active_sequences`, `kv_blocks_in_use` and `kv_blocks_free` from the scheduler.
 - Cancel: when a client disconnects (or a stream is dropped), the sequence is cancelled and its KV blocks return to the pool on the next scheduler iteration.
 
 ## Environment variables
@@ -159,14 +168,9 @@ Each request resolves to its tenant id, which scopes the rate limit bucket and t
 | `VELOX_DRAFT_MODEL` | unset | Engine-level draft GGUF path; the `--draft-model` flag is the normal way to set it. |
 | `RUST_LOG` | `velox_server=info` | Log filter. |
 | `VELOX_SPEC_PROFILE` | off | Log speculative round timings. |
-| `VELOX_PROFILE` | off | Log target forward timings. |
-| `VELOX_OP_PROFILE` | off | Log per-op timings (forces syncs; not for benchmarks). |
-| `VELOX_IO_PROFILE` | off | Log decode H2D/kernel/D2H timings. |
 | `VELOX_PARITY_LOG` | off | Log top-2 logits per target step for parity checks. |
 | `VELOX_DUMP_IDS` | off | Log every emitted token id. |
-| `VELOX_GRAPH_CHECK` | off | Log draft graph position-slot checks each step. |
 | `VELOX_DISABLE_DRAFT_GRAPH` | off | Force eager draft decode. |
-| `VELOX_GRAPH_CAPTURE_ONLY` | off | Capture the draft graph, then fall back to eager. |
 
 ## Run the UI
 

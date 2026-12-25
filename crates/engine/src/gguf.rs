@@ -1,23 +1,28 @@
 //! GGUF quantized inference backend (candle, CPU/CUDA).
 //!
-//! Streams real tokens from a quantized Qwen2/Qwen2.5 GGUF file. One
-//! `GgufEngine` instance exists per request; weights, tokenizer and the KV
-//! prefix cache are shared through `GgufInner` and loaded on first use.
+//! Streams real tokens from a quantized Qwen2/Qwen2.5 GGUF file. Model weights
+//! live once in `GgufInner`; every running sequence gets its own forked
+//! `ModelWeights` (shared weight tensors, private KV cache) on the worker
+//! thread, so several sequences run together with isolated KV state. A single
+//! worker thread still touches the GPU and serializes one forward step at a
+//! time; there is no per-generation lock.
 //!
 //! KV cache: the prompt is split into fixed 16-token blocks. The block pool and
 //! the radix-tree prefix cache (`kv_cache`) own the KV bytes of full prompt
 //! blocks, so a repeated or shared prefix reuses its blocks instead of being
-//! recomputed. Generated tokens beyond the prompt stay in the model's working
-//! KV cache for the lifetime of the request.
+//! recomputed. Each running sequence's KV tensors grow on the device as tokens
+//! are generated and are dropped as soon as the sequence finishes, is
+//! cancelled, disconnects, or is preempted.
 
 use candle_core::quantized::gguf_file;
 use candle_core::{DType, Device, Tensor};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokenizers::Tokenizer;
-use velox_common::{ChatCompletionRequest, TokenChunk};
+use velox_common::{ChatCompletionRequest, ChatMessage, TokenChunk};
 
 use crate::kv_cache::{
     block_bytes_for, PrefixCache, BLOCK_TOKENS, KV_ELEM_BYTES, MAX_POOL_BYTES,
@@ -45,40 +50,28 @@ impl Default for KvDims {
     }
 }
 
-/// Which model in the shared engine a call targets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ModelSlot {
-    /// The large target model.
-    Target,
-    /// The small draft model used by speculative decoding.
-    Draft,
+impl KvDims {
+    /// Bytes of K and V per token for this geometry (FP32 KV).
+    fn bytes_per_token(&self) -> usize {
+        self.layers * 2 * self.kv_heads * self.head_dim * KV_ELEM_BYTES
+    }
 }
 
 /// A job sent to the single CUDA worker thread.
 type WorkerJob = Box<dyn FnOnce(&mut WorkerState) -> anyhow::Result<()> + Send>;
 
-/// State owned by the CUDA worker thread. Only this thread touches the device,
-/// the loaded weights and the KV tensors, so the CUDA context stays valid.
-/// Target and draft each have their own `ModelWeights`; candle's KV cache lives
-/// inside `ModelWeights`, so each model keeps its own KV state.
-/// Per-model incremental state on the worker thread.
+/// Shared per-model weights and, for the draft model, the captured graph
+/// scratch state. Only the worker thread touches the device and KV tensors.
 struct SlotState {
     model: ModelWeights,
-    /// Number of token positions currently held in the model KV cache.
+    /// Scratch KV length used by the draft graph (positions in graph buffers).
     kv_len: usize,
-    /// FP32 logits for the next token after `kv_len`, when available.
+    /// Last logits on the shared slot (kept for the old single-slot helpers).
     last_logits: Option<Vec<f32>>,
     /// CUDA graph for the draft decode step (one capture per KV bucket).
     draft_graph: Option<DraftGraph>,
-    /// Set when a capture or replay failed; the request stays on eager draft.
+    /// Set when a capture or replay failed; draft steps fall back to eager.
     draft_graph_disabled: bool,
-    /// True after a fresh prefill changed the draft KV; the next graph step
-    /// must copy the eager prefix into the graph's fixed KV buffers.
-    draft_graph_stale: bool,
-    /// Private CUDA memory pool for target allocations (fill, verify,
-    /// truncate), isolated from the default pool where the draft graph's
-    /// memory nodes live.
-    verify_pool: Option<GraphPool>,
 }
 
 #[cfg(feature = "cuda")]
@@ -100,7 +93,35 @@ struct DraftGraph {
 }
 
 #[cfg(not(feature = "cuda"))]
-struct DraftGraph {}
+struct DraftGraph {
+    #[allow(dead_code)]
+    kv: Vec<(Tensor, Tensor)>,
+}
+
+/// Per-running-sequence KV state. Lives only on the worker thread.
+struct SessionKv {
+    /// Dedicated target weights (shared tensors) with a private KV cache.
+    target: ModelWeights,
+    target_kv_len: usize,
+    target_last_logits: Option<Vec<f32>>,
+    /// Dedicated draft weights (shared tensors) with a private eager KV cache.
+    draft: Option<ModelWeights>,
+    draft_kv_len: usize,
+    draft_last_logits: Option<Vec<f32>>,
+    spec: Option<SpecRuntime>,
+}
+
+/// Speculative decode state for one running sequence.
+struct SpecRuntime {
+    cfg: SpecConfig,
+    rng: Rng,
+    pending: Option<u32>,
+    queue: VecDeque<u32>,
+    drafted_total: u64,
+    accepted_total: u64,
+    target_passes: u64,
+    emitted_total: u64,
+}
 
 struct WorkerState {
     device: Device,
@@ -108,6 +129,17 @@ struct WorkerState {
     target_path: PathBuf,
     draft: Option<SlotState>,
     draft_path: Option<PathBuf>,
+    /// Private CUDA memory pool for non-graph allocations (target/draft KV).
+    verify_pool: Option<GraphPool>,
+    /// One KV state per open sequence, keyed by session id.
+    sessions: HashMap<u64, SessionKv>,
+}
+
+/// Result of one real-model decode step for one sequence.
+struct StepInfo {
+    token: u32,
+    accept_rate: f32,
+    speedup: f32,
 }
 
 /// Log the largest tensors and total size of a GGUF file, plus whether the
@@ -168,19 +200,24 @@ pub struct GgufInner {
     model_path: PathBuf,
     tokenizer_path: PathBuf,
     device_name: String,
+    /// Normal-priority worker jobs (forward steps, prefill, load).
     worker_tx: std::sync::mpsc::Sender<WorkerJob>,
+    /// High-priority jobs (session release) drained before the next step.
+    urgent_tx: std::sync::mpsc::Sender<WorkerJob>,
     tokenizer: Mutex<Option<Tokenizer>>,
     eos_ids: Mutex<Vec<u32>>,
-    /// Serializes full generations: candle's KV cache lives inside ModelWeights.
-    gen_lock: Arc<tokio::sync::Mutex<()>>,
     model_name: String,
     dims: KvDims,
+    draft_dims: Option<KvDims>,
     /// Fixed KV block pool + radix-tree prefix cache.
     cache: Mutex<PrefixCache>,
     /// Eager load error captured at startup (for example CUDA OOM).
     startup_error: Mutex<Option<String>>,
     /// True when a draft model path is configured for speculative decoding.
     draft_configured: bool,
+    /// Fast path for per-sequence startup after the models are loaded.
+    models_loaded: AtomicBool,
+    next_session_id: AtomicU64,
 }
 
 /// Pick the inference device once at startup. With the `cuda` feature on, try
@@ -211,7 +248,46 @@ impl GgufInner {
         self.draft_configured
     }
 
+    /// Load the tokenizer and both models if they are not loaded yet.
+    pub fn ensure_ready(&self) -> anyhow::Result<()> {
+        self.ensure_loaded()
+    }
+
+    /// Token-level KV block budget for the scheduler. Starts from the prefix
+    /// cache pool size and caps it by free VRAM so 4 GB cards do not run out
+    /// of memory when many long sequences run together. The scheduler limits
+    /// running sequences to this block count and preempts when it is full.
+    pub fn kv_block_budget(&self) -> usize {
+        let total = self
+            .cache
+            .lock()
+            .map(|c| c.stats().total_blocks)
+            .unwrap_or(128);
+        let mut per_token = self.dims.bytes_per_token();
+        if let Some(d) = self.draft_dims {
+            per_token += d.bytes_per_token();
+        }
+        let per_block = per_token.saturating_mul(BLOCK_TOKENS).max(1);
+        let headroom = match gpu_vram_gb() {
+            Some((used, total_gb)) => {
+                let free = (total_gb - used).max(0.0) as f64;
+                // Keep a large share of free VRAM for activations, the draft
+                // graph scratch and allocator fragmentation.
+                (free * 0.55 * 1024.0 * 1024.0 * 1024.0) as usize
+            }
+            None => 256 * 1024 * 1024,
+        };
+        (headroom / per_block).max(8).min(total)
+    }
+
     fn ensure_loaded(&self) -> anyhow::Result<()> {
+        // Fast path after startup: models and tokenizer are already loaded, so
+        // opening a new sequence never queues a blocking worker job.
+        if self.models_loaded.load(Ordering::Acquire)
+            && self.tokenizer.lock().map(|t| t.is_some()).unwrap_or(false)
+        {
+            return Ok(());
+        }
         let mut tok = self
             .tokenizer
             .lock()
@@ -261,8 +337,6 @@ impl GgufInner {
                     last_logits: None,
                     draft_graph: None,
                     draft_graph_disabled: false,
-                    draft_graph_stale: false,
-                    verify_pool: None,
                 });
             }
             if state.draft.is_none() {
@@ -274,8 +348,6 @@ impl GgufInner {
                         last_logits: None,
                         draft_graph: None,
                         draft_graph_disabled: false,
-                        draft_graph_stale: false,
-                        verify_pool: None,
                     });
                 }
             }
@@ -323,8 +395,16 @@ impl GgufInner {
         tokio::task::spawn_blocking(move || inner.run_job(job)).await?
     }
 
-    /// Format the chat into the ChatML template Qwen2.5-Instruct expects.
-    fn encode_chat(&self, req: &ChatCompletionRequest) -> anyhow::Result<Vec<u32>> {
+    /// Queue a high-priority job (used to free a session's KV state).
+    fn send_urgent<F>(&self, job: F)
+    where
+        F: FnOnce(&mut WorkerState) -> anyhow::Result<()> + Send + 'static,
+    {
+        let _ = self.urgent_tx.send(Box::new(job));
+    }
+
+    /// Format a message list into the ChatML template Qwen2.5-Instruct expects.
+    fn encode_messages(&self, messages: &[ChatMessage]) -> anyhow::Result<Vec<u32>> {
         let tok = self
             .tokenizer
             .lock()
@@ -333,7 +413,7 @@ impl GgufInner {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("tokenizer not loaded"))?;
         let mut prompt = String::new();
-        for message in &req.messages {
+        for message in messages {
             prompt.push_str(&format!(
                 "<|im_start|>{}\n{}<|im_end|>\n",
                 message.role, message.content
@@ -346,6 +426,11 @@ impl GgufInner {
         Ok(encoding.get_ids().to_vec())
     }
 
+    /// Keep the legacy request-based encoder for the `Engine` trait path.
+    fn encode_chat(&self, req: &ChatCompletionRequest) -> anyhow::Result<Vec<u32>> {
+        self.encode_messages(&req.messages)
+    }
+
     fn decode(&self, ids: &[u32]) -> anyhow::Result<String> {
         let tok = self
             .tokenizer
@@ -356,6 +441,14 @@ impl GgufInner {
             .ok_or_else(|| anyhow::anyhow!("tokenizer not loaded"))?;
         tok.decode(ids, true)
             .map_err(|e| anyhow::anyhow!("decode failed: {e}"))
+    }
+
+    fn eos_ids_vec(&self) -> anyhow::Result<Vec<u32>> {
+        Ok(self
+            .eos_ids
+            .lock()
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .clone())
     }
 }
 
@@ -455,33 +548,161 @@ fn kv_layers_from_blocks(
     Ok(out)
 }
 
-struct Session {
-    last_logits: Vec<f32>,
-    pos: usize,
+/// One generation sequence on the shared real model. Holds no device state;
+/// its KV state lives on the worker thread under `id`, created on the first
+/// token request and freed through `release` / `preempt` (or on drop).
+pub struct GgufSequence {
+    inner: Arc<GgufInner>,
+    id: u64,
+    prompt_ids: Vec<u32>,
+    prompt_tokens: usize,
+    emitted: Vec<u32>,
+    max_tokens: usize,
+    draft_k: usize,
+    session_open: bool,
+    finished: bool,
+    released: bool,
+    accept_rate: f32,
+    speedup: f32,
 }
 
-/// Mutable state for the speculative decode path of one request.
-struct SpecState {
-    cfg: SpecConfig,
-    rng: Rng,
-    pending: Option<u32>,
-    kv_len: usize,
-    queue: VecDeque<u32>,
-    rounds: u64,
-    drafted_total: u64,
-    accepted_total: u64,
-    target_passes: u64,
+impl GgufSequence {
+    /// Encode the chat messages into prompt token ids and allocate a session id.
+    pub fn new(
+        inner: Arc<GgufInner>,
+        messages: &[ChatMessage],
+        max_tokens: usize,
+        draft_k: usize,
+    ) -> anyhow::Result<Self> {
+        inner.ensure_loaded()?;
+        let prompt_ids = inner.encode_messages(messages)?;
+        if prompt_ids.is_empty() {
+            anyhow::bail!("empty prompt");
+        }
+        let id = inner.next_session_id.fetch_add(1, Ordering::Relaxed);
+        Ok(Self {
+            inner,
+            id,
+            prompt_tokens: prompt_ids.len(),
+            prompt_ids,
+            emitted: Vec::new(),
+            max_tokens: max_tokens.max(1),
+            draft_k,
+            session_open: false,
+            finished: false,
+            released: false,
+            accept_rate: 0.0,
+            speedup: 1.0,
+        })
+    }
+
+    /// Context tokens so far: prompt tokens plus emitted tokens.
+    pub fn context_tokens(&self) -> usize {
+        self.prompt_tokens + self.emitted.len()
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    /// Last observed speculative accept rate and speedup for this sequence.
+    pub fn stats(&self) -> (f32, f32) {
+        (self.accept_rate, self.speedup)
+    }
+
+    /// Free this sequence's KV state on the worker thread.
+    pub fn release(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        if self.session_open {
+            self.session_open = false;
+            let id = self.id;
+            self.inner.send_urgent(move |state| {
+                state.sessions.remove(&id);
+                Ok(())
+            });
+        }
+    }
+
+    /// Drop this sequence's KV state but keep the emitted tokens so the next
+    /// call re-prefills prompt + emitted tokens and resumes the sequence.
+    pub fn preempt(&mut self) {
+        if self.released {
+            return;
+        }
+        if self.session_open {
+            self.session_open = false;
+            let id = self.id;
+            self.inner.send_urgent(move |state| {
+                state.sessions.remove(&id);
+                Ok(())
+            });
+        }
+    }
+
+    /// Produce the next token text. Returns None at EOS or max tokens.
+    pub async fn next_token(&mut self) -> anyhow::Result<Option<String>> {
+        if self.finished || self.released {
+            return Ok(None);
+        }
+        let id = self.id;
+        if !self.session_open {
+            let mut ids = self.prompt_ids.clone();
+            ids.extend_from_slice(&self.emitted);
+            let inner = self.inner.clone();
+            let inner_job = inner.clone();
+            let draft_k = self.draft_k;
+            let emitted_base = self.emitted.len() as u64;
+            inner
+                .run_job_async(move |state| {
+                    session_open_job(&inner_job, state, id, &ids, draft_k, emitted_base)
+                })
+                .await?;
+            self.session_open = true;
+        }
+        let inner = self.inner.clone();
+        let step: StepInfo = inner
+            .run_job_async(move |state| session_step_job(state, id))
+            .await?;
+        self.accept_rate = step.accept_rate;
+        self.speedup = step.speedup;
+        log_token_id(step.token);
+        let eos = inner.eos_ids_vec()?;
+        if eos.contains(&step.token) {
+            self.finished = true;
+            return Ok(None);
+        }
+        let text = inner.decode(&[step.token])?;
+        self.emitted.push(step.token);
+        if self.emitted.len() >= self.max_tokens {
+            self.finished = true;
+        }
+        Ok(Some(text))
+    }
 }
 
-/// Per-request handle that shares weights with other requests and owns one
-/// generation session (KV cache position + last logits).
+impl Drop for GgufSequence {
+    fn drop(&mut self) {
+        if !self.released && self.session_open {
+            let id = self.id;
+            let _ = self.inner.urgent_tx.send(Box::new(
+                move |state: &mut WorkerState| {
+                    state.sessions.remove(&id);
+                    Ok(())
+                },
+            ));
+        }
+    }
+}
+
+/// Mutable state owned by the historical single-request `Engine::step` path.
+/// Each `GgufEngine` owns one `GgufSequence` backed by its own worker session.
 pub struct GgufEngine {
     inner: Arc<GgufInner>,
-    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
-    session: Option<Session>,
-    max_tokens: usize,
-    generated: usize,
-    spec: Option<SpecState>,
+    draft_k: usize,
+    seq: Option<GgufSequence>,
 }
 
 impl GgufEngine {
@@ -511,9 +732,11 @@ impl GgufEngine {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "gguf".to_string());
         let dims = peek_dims(&model_path).unwrap_or_default();
+        let draft_dims = draft_path.as_ref().and_then(|p| peek_dims(p));
         let block_bytes = block_bytes_for(dims.layers, dims.kv_heads, dims.head_dim, BLOCK_TOKENS);
         let total_blocks = (MAX_POOL_BYTES / block_bytes.max(1)).max(1);
         let (worker_tx, worker_rx) = std::sync::mpsc::channel::<WorkerJob>();
+        let (urgent_tx, urgent_rx) = std::sync::mpsc::channel::<WorkerJob>();
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<String>(1);
         let worker_target_path = model_path.clone();
         let worker_draft_path = draft_path.clone();
@@ -528,12 +751,29 @@ impl GgufEngine {
                     target_path: worker_target_path,
                     draft: None,
                     draft_path: worker_draft_path,
+                    verify_pool: None,
+                    sessions: HashMap::new(),
                 };
                 while let Ok(job) = worker_rx.recv() {
+                    // Free sessions first so released KV memory is reclaimed
+                    // before the next forward step starts.
+                    while let Ok(urgent) = urgent_rx.try_recv() {
+                        if let Err(err) = urgent(&mut state) {
+                            tracing::warn!("urgent worker job failed: {err}");
+                        }
+                    }
                     let thread = std::thread::current().name().unwrap_or("unknown").to_string();
                     if let Err(err) = job(&mut state) {
                         tracing::warn!(thread = %thread, "worker job failed: {err}");
                     }
+                    while let Ok(urgent) = urgent_rx.try_recv() {
+                        if let Err(err) = urgent(&mut state) {
+                            tracing::warn!("urgent worker job failed: {err}");
+                        }
+                    }
+                }
+                while let Ok(urgent) = urgent_rx.try_recv() {
+                    let _ = urgent(&mut state);
                 }
             })
             .expect("spawn velox-cuda worker thread");
@@ -550,19 +790,23 @@ impl GgufEngine {
             tokenizer_path: tokenizer_path.as_ref().to_path_buf(),
             device_name,
             worker_tx,
+            urgent_tx,
             tokenizer: Mutex::new(None),
             eos_ids: Mutex::new(Vec::new()),
-            gen_lock: Arc::new(tokio::sync::Mutex::new(())),
             model_name,
             dims,
+            draft_dims,
             cache: Mutex::new(PrefixCache::new(total_blocks, block_bytes)),
             startup_error: Mutex::new(None),
             draft_configured,
+            models_loaded: AtomicBool::new(false),
+            next_session_id: AtomicU64::new(1),
         });
         // Eager load so a VRAM shortfall is logged at startup, not mid-request.
         let loaded = inner.load_models();
         match &loaded {
             Ok(()) => {
+                inner.models_loaded.store(true, Ordering::Release);
                 if let Some((used, total)) = gpu_vram_gb() {
                     tracing::info!("VRAM after models loaded: {used:.2}/{total:.2} GB (used/total)");
                 }
@@ -588,255 +832,16 @@ impl GgufEngine {
     /// Create a per-request engine. When the shared state has a draft model,
     /// the speculative decode path is enabled with lookahead `draft_k`.
     pub fn session_with_k(inner: &Arc<GgufInner>, draft_k: usize) -> Self {
-        let spec = if inner.has_draft() {
-            let mut cfg = SpecConfig::default();
-            // Adaptive clamp is [2, 3]; with at most 3 drafts plus the pending
-            // token the verify batch has at most 4 rows. Four rows stay in the
-            // same MMVQ kernel as plain single-token decode (one weight pass).
-            cfg.max_k = 3;
-            cfg.k = draft_k.clamp(cfg.min_k, cfg.max_k);
-            let rng = Rng::new(cfg.seed);
-            Some(SpecState {
-                cfg,
-                rng,
-                pending: None,
-                kv_len: 0,
-                queue: VecDeque::new(),
-                rounds: 0,
-                drafted_total: 0,
-                accepted_total: 0,
-                target_passes: 0,
-            })
-        } else {
-            None
-        };
         Self {
             inner: inner.clone(),
-            guard: None,
-            session: None,
-            max_tokens: 64,
-            generated: 0,
-            spec,
+            draft_k,
+            seq: None,
         }
-    }
-
-    /// Return FP32 probability vectors (full-vocab softmax) for the next
-    /// `extra_steps` positions after `tokens`, for either model slot.
-    ///
-    /// One prefill over `tokens` gives the first distribution. Each further
-    /// position decodes the argmax token of the previous distribution. The
-    /// chosen model's KV cache is cleared first; each slot keeps its own KV
-    /// state inside its own `ModelWeights`.
-    pub async fn probs_for(
-        &mut self,
-        which: ModelSlot,
-        tokens: &[u32],
-        extra_steps: usize,
-    ) -> anyhow::Result<Vec<Vec<f32>>> {
-        if tokens.is_empty() {
-            anyhow::bail!("probs_for needs a non-empty token prefix");
-        }
-        let _local_guard = if self.guard.is_none() {
-            Some(self.inner.gen_lock.clone().lock_owned().await)
-        } else {
-            None
-        };
-        let inner = self.inner.clone();
-        tokio::task::spawn_blocking(move || inner.ensure_loaded()).await??;
-
-        let tokens = tokens.to_vec();
-        self.inner
-            .run_job_async(move |state| {
-                let device = state.device.clone();
-                let slot = match which {
-                    ModelSlot::Target => state.target.as_mut(),
-                    ModelSlot::Draft => state.draft.as_mut(),
-                }
-                .ok_or_else(|| anyhow::anyhow!("{which:?} model not loaded"))?;
-                if which == ModelSlot::Draft {
-                    slot.draft_graph = None;
-                    slot.draft_graph_disabled = false;
-                    slot.draft_graph_stale = false;
-                }
-                slot.model.clear_kv_cache();
-                let input = Tensor::new(tokens.as_slice(), &device)?.unsqueeze(0)?;;
-                let mut logits = slot
-                    .model
-                    .forward(&input, 0)?
-                    .squeeze(0)?
-                    .to_dtype(DType::F32)?
-                    .to_vec1::<f32>()?;
-                let mut probs = Vec::with_capacity(extra_steps);
-                let mut pos = tokens.len();
-                for step in 0..extra_steps {
-                    if step > 0 {
-                        let next_tok = argmax_f32(&logits);
-                        let input = Tensor::new(&[next_tok], &device)?.unsqueeze(0)?;
-                        logits = slot
-                            .model
-                            .forward(&input, pos)?
-                            .squeeze(0)?
-                            .to_dtype(DType::F32)?
-                            .to_vec1::<f32>()?;
-                        pos += 1;
-                    }
-                    probs.push(softmax_f32(&logits));
-                }
-                slot.kv_len = pos;
-                slot.last_logits = Some(logits);
-                Ok(probs)
-            })
-            .await
     }
 
     async fn ensure_loaded_async(&self) -> anyhow::Result<()> {
         let inner = self.inner.clone();
         tokio::task::spawn_blocking(move || inner.ensure_loaded()).await?
-    }
-
-    /// Prefill a fresh prefix into `which`'s KV cache. Clears that KV first.
-    pub async fn fill(&mut self, which: ModelSlot, tokens: &[u32]) -> anyhow::Result<()> {
-        if tokens.is_empty() {
-            anyhow::bail!("fill needs a non-empty token prefix");
-        }
-        let _local_guard = if self.guard.is_none() {
-            Some(self.inner.gen_lock.clone().lock_owned().await)
-        } else {
-            None
-        };
-        self.ensure_loaded_async().await?;
-        let tokens = tokens.to_vec();
-        self.inner
-            .run_job_async(move |state| job_fill(state, which, &tokens))
-            .await
-    }
-
-    /// Decode `n` positions on top of the current KV state of `which`.
-    /// Returns one FP32 full-vocab probability vector per position.
-    pub async fn probs_next(
-        &mut self,
-        which: ModelSlot,
-        n: usize,
-    ) -> anyhow::Result<Vec<Vec<f32>>> {
-        let _local_guard = if self.guard.is_none() {
-            Some(self.inner.gen_lock.clone().lock_owned().await)
-        } else {
-            None
-        };
-        self.ensure_loaded_async().await?;
-        self.inner
-            .run_job_async(move |state| job_probs_next(state, which, n))
-            .await
-    }
-
-    /// Truncate `which`'s KV cache to `len` positions.
-    pub async fn truncate_kv(&mut self, which: ModelSlot, len: usize) -> anyhow::Result<()> {
-        self.inner
-            .run_job_async(move |state| job_truncate(state, which, len))
-            .await
-    }
-
-    /// Speculative decode path: each step emits one queued token; when the
-    /// queue is empty it runs one speculative round (K draft steps + one
-    /// target verify pass) on the worker thread.
-    async fn speculative_step(
-        &mut self,
-        req: &ChatCompletionRequest,
-        state: &mut EngineState,
-    ) -> anyhow::Result<Option<TokenChunk>> {
-        if self.guard.is_none() {
-            self.guard = Some(self.inner.gen_lock.clone().lock_owned().await);
-            self.ensure_loaded_async().await?;
-            self.max_tokens = req.max_tokens.unwrap_or(64);
-            self.generated = 0;
-            let ids = self.inner.encode_chat(req)?;
-            if ids.is_empty() {
-                anyhow::bail!("empty prompt");
-            }
-            self.fill(ModelSlot::Target, &ids).await?;
-            self.fill(ModelSlot::Draft, &ids).await?;
-            if let Some(spec) = self.spec.as_mut() {
-                spec.kv_len = ids.len();
-                spec.pending = None;
-                spec.queue.clear();
-                spec.rounds = 0;
-                spec.drafted_total = 0;
-                spec.accepted_total = 0;
-                spec.target_passes = 0;
-            }
-        }
-
-        let need_round = self
-            .spec
-            .as_ref()
-            .map(|s| s.queue.is_empty())
-            .unwrap_or(false);
-        if need_round {
-            let spec = self.spec.as_mut().expect("spec state");
-            let cfg = spec.cfg.clone();
-            let rng = spec.rng.clone();
-            let pending = spec.pending;
-            let kv_len = spec.kv_len;
-            let inner = self.inner.clone();
-            let (outcome, cfg, rng) = tokio::task::spawn_blocking(move || {
-                let mut cfg = cfg;
-                let mut rng = rng;
-                let outcome = speculative_round(&inner, &mut cfg, &mut rng, pending, kv_len)?;
-                Ok::<_, anyhow::Error>((outcome, cfg, rng))
-            })
-            .await??;
-            let spec = self.spec.as_mut().expect("spec state");
-            spec.cfg = cfg;
-            spec.rng = rng;
-            spec.kv_len = outcome.new_kv_len;
-            spec.pending = outcome.new_pending;
-            spec.rounds += 1;
-            spec.target_passes += 1;
-            spec.drafted_total += outcome.k_before as u64;
-            spec.accepted_total +=
-                (outcome.accept_rate * outcome.k_before as f32).round() as u64;
-            spec.queue.extend(outcome.tokens);
-        }
-
-        let next_id = self
-            .spec
-            .as_mut()
-            .expect("spec state")
-            .queue
-            .pop_front()
-            .ok_or_else(|| anyhow::anyhow!("speculative queue is empty"))?;
-        log_token_id(next_id);
-        let eos_ids = self
-            .inner
-            .eos_ids
-            .lock()
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .clone();
-        let text = self.inner.decode(&[next_id])?;
-        let hit_eos = eos_ids.contains(&next_id);
-        self.generated += 1;
-        let finished = hit_eos || self.generated >= self.max_tokens;
-        if finished {
-            state.finished = true;
-            self.guard = None;
-            if let Some(spec) = self.spec.as_mut() {
-                spec.queue.clear();
-            }
-            return Ok(Some(TokenChunk {
-                token: if hit_eos { String::new() } else { text },
-                index: state.step_index,
-                logprob: None,
-                is_finished: true,
-            }));
-        }
-        let idx = state.step_index;
-        state.step_index += 1;
-        Ok(Some(TokenChunk {
-            token: text,
-            index: idx,
-            logprob: None,
-            is_finished: false,
-        }))
     }
 }
 
@@ -854,185 +859,35 @@ impl Engine for GgufEngine {
         if state.finished {
             return Ok(None);
         }
-
-        if self.spec.is_some() {
-            return self.speculative_step(req, state).await;
+        if self.seq.is_none() {
+            self.ensure_loaded_async().await?;
+            let max_tokens = req.max_tokens.unwrap_or(64).max(1);
+            let seq = GgufSequence::new(
+                self.inner.clone(),
+                &req.messages,
+                max_tokens,
+                self.draft_k,
+            )?;
+            self.seq = Some(seq);
         }
-
-        // First step of a request: take the generation lock, load the model
-        // if needed, and prefill the prompt.
-        if self.guard.is_none() {
-            self.guard = Some(self.inner.gen_lock.clone().lock_owned().await);
-            let inner = self.inner.clone();
-            tokio::task::spawn_blocking(move || inner.ensure_loaded()).await??;
-            self.max_tokens = req.max_tokens.unwrap_or(64);
-            self.generated = 0;
-        }
-
-        if self.session.is_none() {
-            let ids = self.inner.encode_chat(req)?;
-            if ids.is_empty() {
-                anyhow::bail!("empty prompt");
+        let seq = self.seq.as_mut().expect("sequence created above");
+        match seq.next_token().await? {
+            Some(text) => {
+                let finished = seq.is_finished();
+                let idx = state.step_index;
+                state.step_index += 1;
+                Ok(Some(TokenChunk {
+                    token: text,
+                    index: idx,
+                    logprob: None,
+                    is_finished: finished,
+                }))
             }
-            let dims = self.inner.dims;
-
-            // Reserve KV blocks for this request; fails cleanly when full.
-            let mut plan = {
-                let mut cache = self.inner.cache.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
-                cache.begin_request(&ids, BLOCK_TOKENS)?
-            };
-            let matched = plan.matched_blocks;
-            let prefix_tokens = matched * BLOCK_TOKENS;
-            let full_prompt_blocks = ids.len() / BLOCK_TOKENS;
-
-            // Copy the cached prefix blocks on the CPU side; the worker turns
-            // them back into device tensors on the CUDA thread.
-            let reused_bytes = if matched > 0 {
-                let cache = self.inner.cache.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
-                let mut blocks = Vec::with_capacity(plan.reused_blocks.len());
-                for &block_id in &plan.reused_blocks {
-                    let bytes = cache
-                        .block_bytes(block_id)
-                        .ok_or_else(|| anyhow::anyhow!("KV block {block_id} is not live"))?;
-                    blocks.push(bytes.to_vec());
-                }
-                blocks
-            } else {
-                Vec::new()
-            };
-
-            let job_ids = ids.clone();
-            let (logits, new_blocks) = self
-                .inner
-                .run_job_async(move |state| {
-                    let device = state.device.clone();
-                    let slot = state
-                        .target
-                        .as_mut()
-                        .ok_or_else(|| anyhow::anyhow!("target model not loaded"))?;
-                    let model = &mut slot.model;
-                    let logits = if matched > 0 {
-                        // Prefix hit: restore the cached KV blocks and prefill
-                        // only the new suffix tokens.
-                        let layers_kv = kv_layers_from_blocks(&reused_bytes, dims, &device)?;
-                        model.set_kv_cache_layers(layers_kv)?;
-                        let suffix = &job_ids[prefix_tokens..];
-                        let input = Tensor::new(suffix, &device)?.unsqueeze(0)?;
-                        model.forward(&input, prefix_tokens)?
-                    } else {
-                        model.clear_kv_cache();
-                        let input = Tensor::new(job_ids.as_slice(), &device)?.unsqueeze(0)?;
-                        model.forward(&input, 0)?
-                    };
-                    // Snapshot newly computed full prompt blocks (device to CPU).
-                    let mut new_blocks = Vec::new();
-                    if full_prompt_blocks > matched {
-                        if let Some(layers_kv) = model.kv_cache_layers() {
-                            for seq_block in matched..full_prompt_blocks {
-                                let bytes = block_bytes_from_kv(&layers_kv, dims, seq_block)?;
-                                new_blocks.push((seq_block, bytes));
-                            }
-                        }
-                    }
-                    let logits = logits.squeeze(0)?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
-                    slot.kv_len = job_ids.len();
-                    slot.last_logits = Some(logits.clone());
-                    Ok((logits, new_blocks))
-                })
-                .await?;
-
-            if !new_blocks.is_empty() {
-                let mut cache = self.inner.cache.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
-                for (seq_block, bytes) in &new_blocks {
-                    cache.store_block(&mut plan, *seq_block, bytes)?;
-                }
+            None => {
+                state.finished = true;
+                Ok(None)
             }
-            {
-                let mut cache = self.inner.cache.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
-                cache.finish_request(plan, &ids, BLOCK_TOKENS);
-            }
-
-            self.session = Some(Session {
-                last_logits: logits,
-                pos: ids.len(),
-            });
         }
-
-        let eos_ids = self
-            .inner
-            .eos_ids
-            .lock()
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .clone();
-        let next_id = {
-            let sess = self.session.as_ref().expect("session present");
-            sess.last_logits
-                .iter()
-                .enumerate()
-                .fold((0usize, f32::NEG_INFINITY), |(best_i, best_v), (i, &v)| {
-                    if v > best_v {
-                        (i, v)
-                    } else {
-                        (best_i, best_v)
-                    }
-                })
-                .0
-        };
-        log_token_id(next_id as u32);
-        let text = self.inner.decode(&[next_id as u32])?;
-        let hit_eos = eos_ids.contains(&(next_id as u32));
-        self.generated += 1;
-        let finished = hit_eos || self.generated >= self.max_tokens;
-
-        if finished {
-            state.finished = true;
-            self.session = None;
-            self.guard = None;
-            return Ok(Some(TokenChunk {
-                token: if hit_eos { String::new() } else { text },
-                index: state.step_index,
-                logprob: None,
-                is_finished: true,
-            }));
-        }
-
-        // Feed the sampled token back to get the next logits on the worker.
-        let pos = self.session.as_ref().expect("session present").pos;
-        let roundtrip_started = Instant::now();
-        let next_logits = self
-            .inner
-            .run_job_async(move |state| {
-                let device = state.device.clone();
-                let slot = state
-                    .target
-                    .as_mut()
-                    .ok_or_else(|| anyhow::anyhow!("target model not loaded"))?;
-                decode_one(slot, &device, "target", next_id as u32)?;
-                let logits = slot
-                    .last_logits
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("missing logits after decode"))?;
-                slot.kv_len = pos + 1;
-                Ok(logits)
-            })
-            .await?;
-        if std::env::var_os("VELOX_IO_PROFILE").is_some() {
-            tracing::info!(
-                "io_roundtrip target decode us={}",
-                roundtrip_started.elapsed().as_micros()
-            );
-        }
-        let sess = self.session.as_mut().expect("session present");
-        sess.last_logits = next_logits;
-        sess.pos += 1;
-        let idx = state.step_index;
-        state.step_index += 1;
-        Ok(Some(TokenChunk {
-            token: text,
-            index: idx,
-            logprob: None,
-            is_finished: false,
-        }))
     }
 
     async fn verify_weights(&self) -> anyhow::Result<()> {
@@ -1053,61 +908,110 @@ impl Engine for GgufEngine {
             telemetry.prefix_cache_misses = Some(stats.prefix_cache_misses);
             telemetry.prefix_cache_hit_rate = Some(stats.hit_rate);
         }
-        if let Some(spec) = &self.spec {
-            let accept_rate = if spec.drafted_total > 0 {
-                spec.accepted_total as f32 / spec.drafted_total as f32
-            } else {
-                0.0
-            };
+        if let Some(seq) = &self.seq {
+            let (accept_rate, speedup) = seq.stats();
             telemetry.draft_accept_rate = Some(accept_rate);
-            telemetry.draft_k = Some(spec.cfg.k);
-            telemetry.target_passes = Some(spec.target_passes);
-            // Tokens emitted per target verify pass: the speculative speedup
-            // factor relative to one token per target pass.
-            telemetry.speculative_speedup = Some(if spec.target_passes > 0 {
-                self.generated as f32 / spec.target_passes as f32
-            } else {
-                1.0
-            });
+            telemetry.speculative_speedup = Some(speedup);
         }
         telemetry
     }
 }
 
-/// Prefill a fresh prefix into one slot's KV cache.
-fn job_fill(state: &mut WorkerState, which: ModelSlot, tokens: &[u32]) -> anyhow::Result<()> {
-    let device = state.device.clone();
-    let slot = match which {
-        ModelSlot::Target => state.target.as_mut(),
-        ModelSlot::Draft => state.draft.as_mut(),
-    }
-    .ok_or_else(|| anyhow::anyhow!("{which:?} model not loaded"))?;
-    if which == ModelSlot::Draft {
-        // Fresh request: keep any captured graph for reuse if its bucket fits,
-        // clear the one-request fallback flag, and mark the graph KV stale so
-        // the next step copies this request's prefix into it.
-        slot.draft_graph_disabled = false;
-        slot.draft_graph_stale = true;
-    }
-    let pool_guard = if which == ModelSlot::Target {
-        enter_pool(slot, &device).ok().flatten()
-    } else {
-        None
+/// Prefill a sequence's forked target model with `ids`, using the shared
+/// radix prefix cache when leading blocks match. Returns the next-token logits.
+fn prefill_target_fork(
+    inner: &Arc<GgufInner>,
+    device: &Device,
+    model: &mut ModelWeights,
+    ids: &[u32],
+    verify_pool: &mut Option<GraphPool>,
+) -> anyhow::Result<Vec<f32>> {
+    let dims = inner.dims;
+    let mut plan = {
+        let mut cache = inner.cache.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
+        cache.begin_request(ids, BLOCK_TOKENS)?
     };
+    let matched = plan.matched_blocks;
+    let prefix_tokens = matched * BLOCK_TOKENS;
+    let full_prompt_blocks = ids.len() / BLOCK_TOKENS;
+    let reused_bytes = if matched > 0 {
+        let cache = inner.cache.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut blocks = Vec::with_capacity(plan.reused_blocks.len());
+        for &block_id in &plan.reused_blocks {
+            let bytes = cache
+                .block_bytes(block_id)
+                .ok_or_else(|| anyhow::anyhow!("KV block {block_id} is not live"))?;
+            blocks.push(bytes.to_vec());
+        }
+        blocks
+    } else {
+        Vec::new()
+    };
+
+    let pool_guard = enter_pool(verify_pool, device).ok().flatten();
     let computed = (|| -> anyhow::Result<Vec<f32>> {
-        slot.model.clear_kv_cache();
-        let input = Tensor::new(tokens, &device)?.unsqueeze(0)?;
-        Ok(slot
-            .model
-            .forward(&input, 0)?
+        let logits_t = if matched > 0 {
+            let layers_kv = kv_layers_from_blocks(&reused_bytes, dims, device)?;
+            model.set_kv_cache_layers(layers_kv)?;
+            let suffix = &ids[prefix_tokens..];
+            let input = Tensor::new(suffix, device)?.unsqueeze(0)?;
+            model.forward(&input, prefix_tokens)?
+        } else {
+            model.clear_kv_cache();
+            let input = Tensor::new(ids, device)?.unsqueeze(0)?;
+            model.forward(&input, 0)?
+        };
+        Ok(logits_t
             .squeeze(0)?
             .to_dtype(DType::F32)?
             .to_vec1::<f32>()?)
     })();
     leave_pool(pool_guard);
-    let logits = computed?;
-    slot.kv_len = tokens.len();
-    if which == ModelSlot::Target && std::env::var_os("VELOX_PARITY_LOG").is_some() {
+    let logits = match computed {
+        Ok(l) => l,
+        Err(err) => {
+            if let Ok(mut cache) = inner.cache.lock() {
+                cache.finish_request(plan, ids, BLOCK_TOKENS);
+            }
+            return Err(err);
+        }
+    };
+
+    // Snapshot newly computed full prompt blocks to the block pool.
+    let mut new_blocks: Vec<(usize, Vec<u8>)> = Vec::new();
+    if full_prompt_blocks > matched {
+        if let Some(layers_kv) = model.kv_cache_layers() {
+            let pool_guard = enter_pool(verify_pool, device).ok().flatten();
+            let res = (|| -> anyhow::Result<Vec<(usize, Vec<u8>)>> {
+                let mut out = Vec::new();
+                for seq_block in matched..full_prompt_blocks {
+                    let bytes = block_bytes_from_kv(&layers_kv, dims, seq_block)?;
+                    out.push((seq_block, bytes));
+                }
+                Ok(out)
+            })();
+            leave_pool(pool_guard);
+            match res {
+                Ok(b) => new_blocks = b,
+                Err(err) => {
+                    if let Ok(mut cache) = inner.cache.lock() {
+                        cache.finish_request(plan, ids, BLOCK_TOKENS);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+    {
+        let mut cache = inner.cache.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
+        if !new_blocks.is_empty() {
+            for (seq_block, bytes) in &new_blocks {
+                cache.store_block(&mut plan, *seq_block, bytes)?;
+            }
+        }
+        cache.finish_request(plan, ids, BLOCK_TOKENS);
+    }
+    if std::env::var_os("VELOX_PARITY_LOG").is_some() {
         let (i1, v1, i2, v2) = top2(&logits);
         tracing::info!(
             target: "parity_log",
@@ -1115,121 +1019,453 @@ fn job_fill(state: &mut WorkerState, which: ModelSlot, tokens: &[u32]) -> anyhow
             v1 - v2
         );
     }
-    slot.last_logits = Some(logits);
-    Ok(())
+    Ok(logits)
 }
 
-/// Decode `n` positions on top of one slot's KV state (greedy argmax feed).
-fn job_probs_next(
+/// Open one worker-side sequence: fork target/draft weights with empty KV,
+/// prefill the prefix, and (re)set the speculative state.
+fn session_open_job(
+    inner: &Arc<GgufInner>,
     state: &mut WorkerState,
-    which: ModelSlot,
-    n: usize,
-) -> anyhow::Result<Vec<Vec<f32>>> {
-    let device = state.device.clone();
-    let slot = match which {
-        ModelSlot::Target => state.target.as_mut(),
-        ModelSlot::Draft => state.draft.as_mut(),
-    }
-    .ok_or_else(|| anyhow::anyhow!("{which:?} model not loaded"))?;
-    if which == ModelSlot::Draft && slot.draft_graph.is_some() {
-        // Leave graph mode: restore the KV prefix into eager tensors.
-        let prefix = draft_prefix(slot, slot.kv_len)?;
-        slot.draft_graph = None;
-        restore_draft_eager(slot, prefix)?;
-    }
-    let mut logits = slot
-        .last_logits
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("probs_next: no KV state, call fill first"))?;
-    let mut probs = Vec::with_capacity(n);
-    for step in 0..n {
-        probs.push(softmax_f32(&logits));
-        if step + 1 < n {
-            let tok = argmax_f32(&logits);
-            let input = Tensor::new(&[tok], &device)?.unsqueeze(0)?;
-            logits = slot
-                .model
-                .forward(&input, slot.kv_len)?
-                .squeeze(0)?
-                .to_dtype(DType::F32)?
-                .to_vec1::<f32>()?;
-            slot.kv_len += 1;
-        }
-    }
-    slot.last_logits = Some(logits);
-    Ok(probs)
-}
+    id: u64,
+    ids: &[u32],
+    draft_k: usize,
+    emitted_base: u64,
+) -> anyhow::Result<()> {
+    let WorkerState {
+        device,
+        target,
+        draft,
+        verify_pool,
+        sessions,
+        ..
+    } = state;
+    let device = device.clone();
+    let mut target_model = target
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("target model not loaded"))?
+        .model
+        .fork_empty_kv()?;
+    let logits = prefill_target_fork(inner, &device, &mut target_model, ids, verify_pool)?;
+    target_model.clear_masks();
 
-/// Truncate one slot's KV cache to `len` positions.
-fn job_truncate(state: &mut WorkerState, which: ModelSlot, len: usize) -> anyhow::Result<()> {
-    let device = state.device.clone();
-    let slot = match which {
-        ModelSlot::Target => state.target.as_mut(),
-        ModelSlot::Draft => state.draft.as_mut(),
-    }
-    .ok_or_else(|| anyhow::anyhow!("{which:?} model not loaded"))?;
-    if len > slot.kv_len {
-        anyhow::bail!("truncate_kv: len {len} > current KV length {}", slot.kv_len);
-    }
-    #[cfg(feature = "cuda")]
-    if which == ModelSlot::Draft {
-        if let Some(g) = slot.draft_graph.as_ref() {
-            // Graph KV buffers keep their size; only the device position slot
-            // moves back. Rows past the position are masked and overwritten.
-            set_pos_slot(&g.pos, len, &device)?;
-            slot.kv_len = len;
-            slot.last_logits = None;
-            return Ok(());
+    let mut draft_model = if draft_k > 0 {
+        match draft.as_ref() {
+            Some(src) => Some(src.model.fork_empty_kv()?),
+            None => None,
         }
-    }
-    let pool_guard = if which == ModelSlot::Target {
-        enter_pool(slot, &device).ok().flatten()
     } else {
         None
     };
-    let res = slot.model.truncate_kv(len);
-    leave_pool(pool_guard);
-    res?;
-    slot.kv_len = len;
-    slot.last_logits = None;
+    let mut draft_last_logits = None;
+    let mut draft_kv_len = 0usize;
+    if let Some(dm) = draft_model.as_mut() {
+        let pool_guard = enter_pool(verify_pool, &device).ok().flatten();
+        let res = (|| -> anyhow::Result<Vec<f32>> {
+            dm.clear_kv_cache();
+            let input = Tensor::new(ids, &device)?.unsqueeze(0)?;
+            let out = dm.forward(&input, 0)?;
+            Ok(out.squeeze(0)?.to_dtype(DType::F32)?.to_vec1::<f32>()?)
+        })();
+        leave_pool(pool_guard);
+        let dl = res?;
+        dm.clear_masks();
+        draft_last_logits = Some(dl);
+        draft_kv_len = ids.len();
+    }
+    let spec = if draft_model.is_some() {
+        let mut cfg = SpecConfig::default();
+        cfg.max_k = 3;
+        cfg.k = draft_k.clamp(cfg.min_k, cfg.max_k);
+        Some(SpecRuntime {
+            cfg,
+            rng: Rng::new(SpecConfig::default().seed),
+            pending: None,
+            queue: VecDeque::new(),
+            drafted_total: 0,
+            accepted_total: 0,
+            target_passes: 0,
+            emitted_total: emitted_base,
+        })
+    } else {
+        None
+    };
+    sessions.insert(
+        id,
+        SessionKv {
+            target: target_model,
+            target_kv_len: ids.len(),
+            target_last_logits: Some(logits),
+            draft: draft_model,
+            draft_kv_len,
+            draft_last_logits,
+            spec,
+        },
+    );
     Ok(())
 }
 
-/// Decode one token into `slot` and return its FP32 logits. When
-/// `VELOX_IO_PROFILE` is set, sync after each phase and log the H2D copy,
-/// kernel, and D2H copy times. KV stays in device tensors throughout.
-fn decode_one(
-    slot: &mut SlotState,
+/// Advance one worker-side sequence by one token.
+fn session_step_job(state: &mut WorkerState, id: u64) -> anyhow::Result<StepInfo> {
+    let WorkerState {
+        device,
+        draft: draft_scratch,
+        verify_pool,
+        sessions,
+        ..
+    } = state;
+    let device = device.clone();
+    let sess = sessions
+        .get_mut(&id)
+        .ok_or_else(|| anyhow::anyhow!("session {id} is not open"))?;
+    let SessionKv {
+        target,
+        target_kv_len,
+        target_last_logits,
+        draft,
+        draft_kv_len,
+        draft_last_logits,
+        spec,
+    } = sess;
+
+    if spec.is_none() {
+        let logits = target_last_logits
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("target KV not primed"))?;
+        let tok = argmax_f32(logits);
+        let pos = *target_kv_len;
+        let pool_guard = enter_pool(verify_pool, &device).ok().flatten();
+        let res = decode_weights(target, &device, "target", tok, pos);
+        leave_pool(pool_guard);
+        let next = res?;
+        *target_kv_len = pos + 1;
+        *target_last_logits = Some(next);
+        return Ok(StepInfo {
+            token: tok,
+            accept_rate: 0.0,
+            speedup: 1.0,
+        });
+    }
+
+    if spec.as_ref().expect("spec state").queue.is_empty() {
+        let (pending, k_before, mut cfg, mut rng) = {
+            let s = spec.as_ref().expect("spec state");
+            (s.pending, s.cfg.k, s.cfg.clone(), s.rng.clone())
+        };
+        let start = *target_kv_len;
+        debug_assert_eq!(start, *draft_kv_len);
+        let draft_model = draft
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("draft model missing"))?;
+        let (proposals, graph_used) = draft_batch(
+            &device,
+            draft_model,
+            draft_kv_len,
+            draft_last_logits,
+            draft_scratch,
+            verify_pool,
+            pending,
+            k_before,
+        )?;
+        let draft_tokens: Vec<u32> = proposals.iter().map(|(t, _)| *t).collect();
+        let target_dists = target_verify_session(
+            &device,
+            verify_pool,
+            target,
+            target_kv_len,
+            target_last_logits,
+            pending,
+            &draft_tokens,
+        )?;
+
+        struct CachedDraft {
+            items: VecDeque<(u32, Vec<f32>)>,
+        }
+        impl DraftLike for CachedDraft {
+            fn draft_step(&mut self) -> Vec<(u32, Vec<f32>)> {
+                self.items.pop_front().map(|x| vec![x]).unwrap_or_default()
+            }
+        }
+        struct CachedTarget {
+            dists: Vec<Vec<f32>>,
+        }
+        impl TargetLike for CachedTarget {
+            fn verify(&mut self, _tokens: &[u32]) -> Vec<Vec<f32>> {
+                self.dists.clone()
+            }
+        }
+        let mut draft_impl = CachedDraft {
+            items: proposals.into(),
+        };
+        let mut target_impl = CachedTarget {
+            dists: target_dists,
+        };
+        let result = speculative_decode(&mut draft_impl, &mut target_impl, &mut cfg, &mut rng);
+        if result.tokens.is_empty() {
+            anyhow::bail!("speculative round produced no tokens");
+        }
+        let accepted = result.tokens.len() - 1;
+        let base = start + usize::from(pending.is_some());
+        let new_kv_len = base + accepted;
+
+        // Trim the target KV to the accepted prefix.
+        let pool_guard = enter_pool(verify_pool, &device).ok().flatten();
+        let trim_res = target.truncate_kv(new_kv_len);
+        leave_pool(pool_guard);
+        trim_res?;
+        *target_kv_len = new_kv_len;
+        *target_last_logits = None;
+
+        // Update the draft KV to the accepted prefix.
+        if graph_used {
+            let graph_kv = draft_scratch
+                .as_ref()
+                .and_then(|s| s.draft_graph.as_ref())
+                .map(|g| g.kv.clone())
+                .ok_or_else(|| anyhow::anyhow!("draft graph buffers missing"))?;
+            let add = new_kv_len.saturating_sub(start);
+            if add > 0 {
+                let cur_layers = draft
+                    .as_ref()
+                    .and_then(|m| m.kv_cache_layers())
+                    .ok_or_else(|| anyhow::anyhow!("draft eager KV missing"))?;
+                let pool_guard = enter_pool(verify_pool, &device).ok().flatten();
+                let res = (|| -> anyhow::Result<Vec<(Tensor, Tensor)>> {
+                    let mut merged = Vec::with_capacity(cur_layers.len());
+                    for ((ck, cv), (gk, gv)) in cur_layers.iter().zip(graph_kv.iter()) {
+                        let gk_rows = gk.narrow(2, start, add)?.contiguous()?;
+                        let gv_rows = gv.narrow(2, start, add)?.contiguous()?;
+                        merged.push((
+                            Tensor::cat(&[ck, &gk_rows], 2)?,
+                            Tensor::cat(&[cv, &gv_rows], 2)?,
+                        ));
+                    }
+                    Ok(merged)
+                })();
+                leave_pool(pool_guard);
+                draft
+                    .as_mut()
+                    .expect("draft model present")
+                    .set_kv_cache_layers(res?)?;
+            }
+            *draft_kv_len = new_kv_len;
+            *draft_last_logits = None;
+        } else {
+            if let Some(dm) = draft.as_mut() {
+                let pool_guard = enter_pool(verify_pool, &device).ok().flatten();
+                let res = dm.truncate_kv(new_kv_len);
+                leave_pool(pool_guard);
+                res?;
+            }
+            *draft_kv_len = new_kv_len;
+            *draft_last_logits = None;
+        }
+
+        let s = spec.as_mut().expect("spec state");
+        s.cfg = cfg;
+        s.rng = rng;
+        s.pending = result.tokens.last().copied();
+        s.queue.extend(result.tokens.iter().copied());
+        s.drafted_total += k_before as u64;
+        s.accepted_total += accepted as u64;
+        s.target_passes += 1;
+    }
+
+    let s = spec.as_mut().expect("spec state");
+    let tok = s
+        .queue
+        .pop_front()
+        .ok_or_else(|| anyhow::anyhow!("speculative queue is empty"))?;
+    s.emitted_total += 1;
+    let accept_rate = if s.drafted_total > 0 {
+        s.accepted_total as f32 / s.drafted_total as f32
+    } else {
+        0.0
+    };
+    let speedup = if s.target_passes > 0 {
+        s.emitted_total as f32 / s.target_passes as f32
+    } else {
+        1.0
+    };
+    Ok(StepInfo {
+        token: tok,
+        accept_rate,
+        speedup,
+    })
+}
+
+/// Run the draft side of one speculative round: pending feed plus K greedy
+/// draft steps. Uses the shared CUDA graph scratch when available and falls
+/// back to the sequence's eager draft KV otherwise.
+fn draft_batch(
+    device: &Device,
+    draft_model: &mut ModelWeights,
+    draft_kv_len: &mut usize,
+    draft_last_logits: &mut Option<Vec<f32>>,
+    draft_scratch: &mut Option<SlotState>,
+    verify_pool: &mut Option<GraphPool>,
+    pending: Option<u32>,
+    k: usize,
+) -> anyhow::Result<(Vec<(u32, Vec<f32>)>, bool)> {
+    let start = *draft_kv_len;
+    #[cfg(feature = "cuda")]
+    if let Some(scratch) = draft_scratch.as_mut() {
+        if !scratch.draft_graph_disabled
+            && std::env::var_os("VELOX_DISABLE_DRAFT_GRAPH").is_none()
+        {
+            let res = graph_draft_batch(
+                scratch,
+                device,
+                draft_model,
+                start,
+                draft_last_logits.as_ref(),
+                pending,
+                k,
+            );
+            match res {
+                Ok(proposals) => {
+                    *draft_kv_len = start + usize::from(pending.is_some()) + k;
+                    *draft_last_logits = None;
+                    return Ok((proposals, true));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "draft CUDA graph step failed ({err}); falling back to eager draft"
+                    );
+                    scratch.draft_graph_disabled = true;
+                    scratch.draft_graph = None;
+                }
+            }
+        }
+    }
+
+    // Eager path on the sequence's own draft KV cache.
+    let mut last_logits = if let Some(p) = pending {
+        let pos = *draft_kv_len;
+        let pool_guard = enter_pool(verify_pool, device).ok().flatten();
+        let res = decode_weights(draft_model, device, "draft", p, pos);
+        leave_pool(pool_guard);
+        let logits = res?;
+        *draft_kv_len = pos + 1;
+        logits
+    } else {
+        draft_last_logits
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("draft KV not primed"))?
+    };
+    let mut out = Vec::with_capacity(k);
+    for _ in 0..k {
+        let probs = softmax_f32(&last_logits);
+        let tok = argmax_f32(&last_logits);
+        let pos = *draft_kv_len;
+        let pool_guard = enter_pool(verify_pool, device).ok().flatten();
+        let res = decode_weights(draft_model, device, "draft", tok, pos);
+        leave_pool(pool_guard);
+        last_logits = res?;
+        *draft_kv_len = pos + 1;
+        out.push((tok, probs));
+    }
+    *draft_last_logits = Some(last_logits);
+    Ok((out, false))
+}
+
+/// Target verify for one session: score `pending` (if any) plus the K draft
+/// tokens in one forward pass, using the same exact arithmetic as plain decode.
+fn target_verify_session(
+    device: &Device,
+    verify_pool: &mut Option<GraphPool>,
+    target: &mut ModelWeights,
+    target_kv_len: &mut usize,
+    target_last_logits: &mut Option<Vec<f32>>,
+    pending: Option<u32>,
+    drafts: &[u32],
+) -> anyhow::Result<Vec<Vec<f32>>> {
+    let prefix_logits = target_last_logits.clone();
+    let mut seq: Vec<u32> = Vec::with_capacity(drafts.len() + usize::from(pending.is_some()));
+    if let Some(p) = pending {
+        seq.push(p);
+    }
+    seq.extend_from_slice(drafts);
+    let k = drafts.len();
+    let rows: Vec<Vec<f32>> = if seq.is_empty() {
+        Vec::new()
+    } else {
+        let real_len = seq.len();
+        let kv_before = *target_kv_len;
+        let mut kv_len = *target_kv_len;
+        let pool_guard = enter_pool(verify_pool, device).ok().flatten();
+        let computed = (|| -> anyhow::Result<(Vec<f32>, usize)> {
+            let input = Tensor::new(seq.as_slice(), device)?.unsqueeze(0)?;
+            let logits = target.forward_verify(&input, kv_len)?;
+            kv_len += real_len;
+            let vocab = logits.dims().last().copied().unwrap_or(0);
+            let flat = logits
+                .flatten_all()?
+                .to_dtype(DType::F32)?
+                .to_vec1::<f32>()?;
+            Ok((flat, vocab))
+        })();
+        leave_pool(pool_guard);
+        let (flat, vocab) = computed?;
+        if let Some(idx) = flat.iter().position(|v| !v.is_finite()) {
+            let row = if vocab > 0 { idx / vocab } else { 0 };
+            let col = if vocab > 0 { idx % vocab } else { 0 };
+            tracing::warn!(
+                "target verify non-finite logits at row={row} col={col} value={} seq_len={real_len} kv_len_before={kv_before} pending={:?} drafts={:?}",
+                flat[idx], pending, drafts
+            );
+        }
+        let mut rows = Vec::with_capacity(real_len);
+        if vocab > 0 {
+            for chunk in flat.chunks(vocab).take(real_len) {
+                if std::env::var_os("VELOX_PARITY_LOG").is_some() {
+                    let (i1, v1, i2, v2) = top2(chunk);
+                    tracing::info!(
+                        target: "parity_log",
+                        "verify top1_id={i1} top1={v1:.6} top2_id={i2} top2={v2:.6} gap={:.6e}",
+                        v1 - v2
+                    );
+                }
+                rows.push(chunk.to_vec());
+            }
+        }
+        *target_kv_len = kv_len;
+        if let Some(last) = rows.last() {
+            *target_last_logits = Some(last.clone());
+        }
+        rows
+    };
+    let mut dists = Vec::with_capacity(k + 1);
+    if pending.is_none() {
+        let pl = prefix_logits
+            .ok_or_else(|| anyhow::anyhow!("target KV not primed; call fill first"))?;
+        dists.push(greedy_one_hot(&pl));
+        for row in rows.iter().take(k) {
+            dists.push(greedy_one_hot(row));
+        }
+    } else {
+        for row in &rows {
+            dists.push(greedy_one_hot(row));
+        }
+    }
+    Ok(dists)
+}
+
+/// Decode one token into a forked model and return its FP32 logits. KV stays
+/// in device tensors throughout.
+fn decode_weights(
+    model: &mut ModelWeights,
     device: &Device,
     label: &str,
     token: u32,
+    pos: usize,
 ) -> anyhow::Result<Vec<f32>> {
-    let profile = std::env::var_os("VELOX_IO_PROFILE").is_some();
-    let pos = slot.kv_len;
-    let input;
-    let logits_t;
-    let mut h2d_us = 0u128;
-    let mut kernel_us = 0u128;
-    if profile {
-        device.synchronize()?;
-        let t = Instant::now();
-        input = Tensor::new(&[token], device)?.unsqueeze(0)?;
-        device.synchronize()?;
-        h2d_us = t.elapsed().as_micros();
-        let t = Instant::now();
-        logits_t = slot.model.forward(&input, pos)?;
-        device.synchronize()?;
-        kernel_us = t.elapsed().as_micros();
-    } else {
-        input = Tensor::new(&[token], device)?.unsqueeze(0)?;
-        logits_t = slot.model.forward(&input, pos)?;
-    }
-    let t = Instant::now();
+    let input = Tensor::new(&[token], device)?.unsqueeze(0)?;
+    let logits_t = model.forward(&input, pos)?;
     let logits = logits_t
         .squeeze(0)?
         .to_dtype(DType::F32)?
         .to_vec1::<f32>()?;
-    let d2h_us = t.elapsed().as_micros();
     if label == "target" && std::env::var_os("VELOX_PARITY_LOG").is_some() {
         let (i1, v1, i2, v2) = top2(&logits);
         tracing::info!(
@@ -1238,82 +1474,7 @@ fn decode_one(
             v1 - v2
         );
     }
-    if profile {
-        tracing::info!(
-            "io_profile {label} pos={pos} h2d_us={h2d_us} kernel_us={kernel_us} d2h_us={d2h_us}"
-        );
-    }
-    slot.kv_len += 1;
-    slot.last_logits = Some(logits.clone());
     Ok(logits)
-}
-
-/// Feed one token into one slot's KV cache and update its last logits.
-fn job_feed(state: &mut WorkerState, which: ModelSlot, token: u32) -> anyhow::Result<()> {
-    let device = state.device.clone();
-    let slot = match which {
-        ModelSlot::Target => state.target.as_mut(),
-        ModelSlot::Draft => state.draft.as_mut(),
-    }
-    .ok_or_else(|| anyhow::anyhow!("{which:?} model not loaded"))?;
-    if which == ModelSlot::Draft {
-        draft_decode_token(slot, &device, token)?;
-        return Ok(());
-    }
-    decode_one(slot, &device, "target", token)?;
-    Ok(())
-}
-
-/// Draft step: softmax the current draft logits, pick the greedy token, feed
-/// it into the draft KV cache and return `(token, probs)`.
-fn job_draft_step(state: &mut WorkerState) -> anyhow::Result<(u32, Vec<f32>)> {
-    let device = state.device.clone();
-    let slot = state
-        .draft
-        .as_mut()
-        .ok_or_else(|| anyhow::anyhow!("draft model not loaded"))?;
-    let logits = slot
-        .last_logits
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("draft KV not primed"))?;
-    let probs = softmax_f32(&logits);
-    let tok = argmax_f32(&logits);
-    draft_decode_token(slot, &device, tok)?;
-    Ok((tok, probs))
-}
-
-/// Narrow the draft KV cache to its first `len` rows (a standalone prefix).
-fn draft_prefix(
-    slot: &SlotState,
-    len: usize,
-) -> anyhow::Result<Option<Vec<(Tensor, Tensor)>>> {
-    if len == 0 {
-        return Ok(None);
-    }
-    let kv = slot
-        .model
-        .kv_cache_layers()
-        .ok_or_else(|| anyhow::anyhow!("draft KV cache is empty"))?;
-    let mut out = Vec::with_capacity(kv.len());
-    for (k, v) in kv {
-        out.push((
-            k.narrow(2, 0, len)?.contiguous()?,
-            v.narrow(2, 0, len)?.contiguous()?,
-        ));
-    }
-    Ok(Some(out))
-}
-
-/// Put the draft model back into eager KV mode with `prefix` rows.
-fn restore_draft_eager(
-    slot: &mut SlotState,
-    prefix: Option<Vec<(Tensor, Tensor)>>,
-) -> anyhow::Result<()> {
-    match prefix {
-        Some(layers) => slot.model.set_kv_cache_layers(layers)?,
-        None => slot.model.clear_kv_cache(),
-    }
-    Ok(())
 }
 
 /// Smallest power-of-two KV bucket (at least 32) that holds `need` positions.
@@ -1334,121 +1495,155 @@ fn set_pos_slot(pos: &Tensor, value: usize, device: &Device) -> anyhow::Result<(
     Ok(())
 }
 
-/// Capture one draft decode graph for `bucket`, copying the current KV prefix
-/// into the fixed bucket buffers. Replaces any previous capture.
+/// Capture one draft decode graph for `bucket` with empty fixed KV buffers.
+/// The first replay of a round writes the sequence prefix into those buffers.
 #[cfg(feature = "cuda")]
 fn capture_draft_graph(
     slot: &mut SlotState,
     device: &Device,
     bucket: usize,
-    warm_token: u32,
 ) -> anyhow::Result<()> {
     use candle_core::cuda_backend::cudarc::driver as cudarc_driver;
     use candle_core::cuda_backend::cudarc::driver::sys::{
         CUgraphInstantiate_flags, CUstreamCaptureMode,
     };
     let started = Instant::now();
-    let kv_len = slot.kv_len;
-    let prefix = draft_prefix(slot, kv_len)?;
-    // Drop the old capture before creating the new one.
     slot.draft_graph = None;
-    let result = (|| -> anyhow::Result<DraftGraph> {
-        slot.model.init_graph_kv(bucket, device)?;
-        if let Some(prefix) = &prefix {
-            let zeros_layers = slot
-                .model
-                .kv_cache_layers()
-                .ok_or_else(|| anyhow::anyhow!("graph KV buffers missing"))?;
-            let pad = bucket - kv_len;
-            let mut merged = Vec::with_capacity(zeros_layers.len());
-            for ((old_k, old_v), (zero_k, _zero_v)) in prefix.iter().zip(zeros_layers) {
-                let d = zero_k.dims();
-                let zk = Tensor::zeros((d[0], d[1], pad, d[3]), DType::F32, device)?;
-                let zv = Tensor::zeros((d[0], d[1], pad, d[3]), DType::F32, device)?;
-                merged.push((
-                    Tensor::cat(&[old_k, &zk], 2)?,
-                    Tensor::cat(&[old_v, &zv], 2)?,
-                ));
-            }
-            slot.model.set_kv_cache_layers(merged)?;
-        }
-        let graph_kv = slot
-            .model
-            .kv_cache_layers()
-            .ok_or_else(|| anyhow::anyhow!("graph KV buffers missing"))?
-            .to_vec();
-        let hidden = slot.model.hidden_size();
-        let emb = Tensor::zeros((1, 1, hidden), DType::F32, device)?;
-        let pos = Tensor::new(&[kv_len as u32], device)?;
-        let (logits_buf, zero_idx) = slot.model.alloc_graph_io(device)?;
-        let cuda_dev = device.as_cuda_device()?;
-        let stream = cuda_dev.cuda_stream();
-        let htod_guard = cuda_dev.enable_cuda_graph_htod_cache();
-        // Warm the allocator and kernels outside capture.
-        for _ in 0..2 {
-            set_pos_slot(&pos, kv_len, device)?;
-            slot.model.set_embedding_slot(warm_token, &emb)?;
-            let _ = slot.model.graph_forward(&emb, &pos, bucket)?;
-            device.synchronize()?;
-        }
-        set_pos_slot(&pos, kv_len, device)?;
+    slot.model.init_graph_kv(bucket, device)?;
+    let graph_kv = slot
+        .model
+        .kv_cache_layers()
+        .ok_or_else(|| anyhow::anyhow!("graph KV buffers missing"))?
+        .to_vec();
+    let hidden = slot.model.hidden_size();
+    let emb = Tensor::zeros((1, 1, hidden), DType::F32, device)?;
+    let pos = Tensor::new(&[0u32], device)?;
+    let (logits_buf, zero_idx) = slot.model.alloc_graph_io(device)?;
+    let cuda_dev = device.as_cuda_device()?;
+    let stream = cuda_dev.cuda_stream();
+    let htod_guard = cuda_dev.enable_cuda_graph_htod_cache();
+    // Warm the allocator and kernels outside capture.
+    for _ in 0..2 {
+        set_pos_slot(&pos, 0, device)?;
+        slot.model.set_embedding_slot(0, &emb)?;
+        let _ = slot.model.graph_forward(&emb, &pos, bucket)?;
         device.synchronize()?;
-        // Capture on the default pool; target allocations use a private pool.
-        let captured_result = (|| -> anyhow::Result<cudarc_driver::CudaGraph> {
-            stream
-                .begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
-                .map_err(|e| anyhow::anyhow!("begin capture: {e}"))?;
-            let captured = slot.model.graph_forward_into(
-                &emb,
-                &pos,
-                bucket,
-                &logits_buf,
-                &zero_idx,
-            );
-            let ended = stream.end_capture(CUgraphInstantiate_flags(0));
-            let () = captured?;
-            let graph = ended
-                .map_err(|e| anyhow::anyhow!("end capture: {e}"))?
-                .ok_or_else(|| anyhow::anyhow!("capture returned no graph"))?;
-            Ok(graph)
-        })();
-        let graph = captured_result?;
-        Ok(DraftGraph {
-            bucket,
-            graph,
-            logits: logits_buf,
-            zero_idx,
-            emb,
-            pos,
-            kv: graph_kv,
-        })
-    })();
-    match result {
-        Ok(graph) => {
-            slot.draft_graph = Some(graph);
-            slot.draft_graph_stale = false;
-            let vram = match gpu_vram_gb() {
-                Some((used, total)) => format!(" vram={used:.2}/{total:.2} GB"),
-                None => String::new(),
-            };
-            tracing::info!(
-                "draft graph capture bucket={bucket} kv_len={kv_len} ms={:.1}{vram}",
-                started.elapsed().as_secs_f64() * 1000.0
-            );
-            Ok(())
-        }
-        Err(err) => {
-            restore_draft_eager(slot, prefix)?;
-            Err(err)
-        }
     }
+    set_pos_slot(&pos, 0, device)?;
+    device.synchronize()?;
+    // Capture on the default pool; session tensor work uses a private pool.
+    let captured_result = (|| -> anyhow::Result<cudarc_driver::CudaGraph> {
+        stream
+            .begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+            .map_err(|e| anyhow::anyhow!("begin capture: {e}"))?;
+        let captured = slot.model.graph_forward_into(
+            &emb,
+            &pos,
+            bucket,
+            &logits_buf,
+            &zero_idx,
+        );
+        let ended = stream.end_capture(CUgraphInstantiate_flags(0));
+        let () = captured?;
+        let graph = ended
+            .map_err(|e| anyhow::anyhow!("end capture: {e}"))?
+            .ok_or_else(|| anyhow::anyhow!("capture returned no graph"))?;
+        Ok(graph)
+    })();
+    drop(htod_guard);
+    let graph = captured_result?;
+    slot.draft_graph = Some(DraftGraph {
+        bucket,
+        graph,
+        logits: logits_buf,
+        zero_idx,
+        emb,
+        pos,
+        kv: graph_kv,
+    });
+    slot.kv_len = 0;
+    let vram = match gpu_vram_gb() {
+        Some((used, total)) => format!(" vram={used:.2}/{total:.2} GB"),
+        None => String::new(),
+    };
+    tracing::info!(
+        "draft graph capture bucket={bucket} ms={:.1}{vram}",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(())
 }
 
-/// Enter a private memory pool for target allocations, so graph memory nodes
-/// (which live in the default pool) can never alias target KV tensors.
+/// Run one draft batch with the shared CUDA graph scratch: load the sequence
+/// prefix into the graph KV buffers, feed `pending` (if any), then K greedy
+/// draft steps. The caller copies the accepted rows back into the sequence's
+/// eager draft KV.
+#[cfg(feature = "cuda")]
+fn graph_draft_batch(
+    scratch: &mut SlotState,
+    device: &Device,
+    draft_model: &ModelWeights,
+    start: usize,
+    initial_logits: Option<&Vec<f32>>,
+    pending: Option<u32>,
+    k: usize,
+) -> anyhow::Result<Vec<(u32, Vec<f32>)>> {
+    let need = start + usize::from(pending.is_some()) + k;
+    let bucket = draft_bucket_for(need);
+    let recapture = match &scratch.draft_graph {
+        Some(g) => need > g.bucket,
+        None => true,
+    };
+    if recapture {
+        capture_draft_graph(scratch, device, bucket)?;
+    }
+    if start > 0 {
+        let layers = draft_model
+            .kv_cache_layers()
+            .ok_or_else(|| anyhow::anyhow!("draft KV cache is empty"))?;
+        let g = scratch
+            .draft_graph
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("draft graph missing"))?;
+        write_graph_prefix(g, &layers, start, device)?;
+    }
+    {
+        let g = scratch
+            .draft_graph
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("draft graph missing"))?;
+        set_pos_slot(&g.pos, start, device)?;
+    }
+    let mut cur = start;
+    let mut last_logits: Option<Vec<f32>> = None;
+    if let Some(p) = pending {
+        scratch.kv_len = cur;
+        let logits = replay_draft_graph(scratch, device, p)?;
+        cur += 1;
+        last_logits = Some(logits);
+    }
+    let mut last_logits = match last_logits {
+        Some(l) => l,
+        None => initial_logits
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("draft KV not primed"))?,
+    };
+    let mut out = Vec::with_capacity(k);
+    for _ in 0..k {
+        let probs = softmax_f32(&last_logits);
+        let tok = argmax_f32(&last_logits);
+        scratch.kv_len = cur;
+        last_logits = replay_draft_graph(scratch, device, tok)?;
+        cur += 1;
+        out.push((tok, probs));
+    }
+    Ok(out)
+}
+
+/// Enter a private memory pool for session allocations, so graph memory nodes
+/// (which live in the default pool) can never alias sequence KV tensors.
 #[cfg(feature = "cuda")]
 fn enter_pool(
-    slot: &mut SlotState,
+    pool: &mut Option<GraphPool>,
     device: &Device,
 ) -> anyhow::Result<Option<(candle_core::cuda_backend::cudarc::driver::sys::CUdevice, candle_core::cuda_backend::cudarc::driver::sys::CUmemoryPool)>> {
     use candle_core::cuda_backend::cudarc::driver as cudarc_driver;
@@ -1458,7 +1653,7 @@ fn enter_pool(
         .map_err(|e| anyhow::anyhow!("get device: {e}"))?;
     let prev = unsafe { cudarc_driver::result::device::get_mem_pool(cu_dev) }
         .map_err(|e| anyhow::anyhow!("get mem pool: {e}"))?;
-    if slot.verify_pool.is_none() {
+    if pool.is_none() {
         let mut props: cudarc_driver::sys::CUmemPoolProps = unsafe { std::mem::zeroed() };
         props.allocType =
             cudarc_driver::sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -1467,19 +1662,19 @@ fn enter_pool(
         props.location.type_ =
             cudarc_driver::sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
         props.location.id = stream.context().ordinal() as i32;
-        let pool = unsafe { cudarc_driver::result::mem_pool::create(&props as *const _) }
-            .map_err(|e| anyhow::anyhow!("create target pool: {e}"))?;
-        slot.verify_pool = Some(pool);
+        let created = unsafe { cudarc_driver::result::mem_pool::create(&props as *const _) }
+            .map_err(|e| anyhow::anyhow!("create session pool: {e}"))?;
+        *pool = Some(created);
     }
     unsafe {
-        cudarc_driver::result::device::set_mem_pool(cu_dev, slot.verify_pool.expect("pool"))
+        cudarc_driver::result::device::set_mem_pool(cu_dev, pool.expect("pool"))
     }
-    .map_err(|e| anyhow::anyhow!("set target pool: {e}"))?;
+    .map_err(|e| anyhow::anyhow!("set session pool: {e}"))?;
     Ok(Some((cu_dev, prev)))
 }
 
 #[cfg(not(feature = "cuda"))]
-fn enter_pool(_slot: &mut SlotState, _device: &Device) -> anyhow::Result<Option<()>> {
+fn enter_pool(_pool: &mut Option<()>, _device: &Device) -> anyhow::Result<Option<()>> {
     Ok(None)
 }
 
@@ -1500,7 +1695,6 @@ fn replay_draft_graph(
     device: &Device,
     token: u32,
 ) -> anyhow::Result<Vec<f32>> {
-    use candle_core::cuda_backend::cudarc::driver as cudarc_driver;
     let started = Instant::now();
     let g = slot
         .draft_graph
@@ -1516,30 +1710,12 @@ fn replay_draft_graph(
         .flatten_all()?
         .to_dtype(DType::F32)?
         .to_vec1::<f32>()?;
-    let check_env = std::env::var_os("VELOX_GRAPH_CHECK").is_some();
-    if check_env || logits.iter().any(|v| !v.is_finite()) {
-        let pos_after = g.pos.flatten_all()?.to_vec1::<u32>()?;
-        let bad = logits.iter().position(|v| !v.is_finite());
-        let kv_pos = slot.kv_len;
-        if let Some(idx) = bad {
-            let (mut kv_bad, mut kv_max) = (0usize, 0f32);
-            for (k, v) in g.kv.iter().take(1) {
-                for t in [k, v] {
-                    let vals = t.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
-                    kv_bad += vals.iter().filter(|x| !x.is_finite()).count();
-                    kv_max = kv_max.max(vals.iter().fold(0f32, |m, x| m.max(x.abs())));
-                }
-            }
-            tracing::warn!(
-                "draft graph non-finite logits at idx={idx} value={} pos_slot_after={pos_after:?} kv_len_before={kv_pos} bucket={} token={} layer0_kv_bad={kv_bad} layer0_kv_maxabs={kv_max:.3e}",
-                logits[idx], g.bucket, token
-            );
-        } else if check_env {
-            tracing::info!(
-                "draft graph ok pos_slot_after={pos_after:?} kv_len_before={kv_pos} bucket={}",
-                g.bucket
-            );
-        }
+    if logits.iter().any(|v| !v.is_finite()) {
+        tracing::warn!(
+            "draft graph non-finite logits bucket={} token={}",
+            g.bucket,
+            token
+        );
     }
     if std::env::var_os("VELOX_SPEC_PROFILE").is_some() {
         tracing::info!(
@@ -1578,92 +1754,6 @@ fn write_graph_prefix(
     Ok(())
 }
 
-/// Decode one draft token, using the captured CUDA graph when possible and
-/// falling back to eager decode for the request if capture or replay fails.
-fn draft_decode_token(
-    slot: &mut SlotState,
-    device: &Device,
-    token: u32,
-) -> anyhow::Result<Vec<f32>> {
-    #[cfg(feature = "cuda")]
-    if !slot.draft_graph_disabled
-        && std::env::var_os("VELOX_DISABLE_DRAFT_GRAPH").is_none()
-    {
-        let need = slot.kv_len + 1;
-        let recapture = match &slot.draft_graph {
-            Some(g) => need > g.bucket,
-            None => true,
-        };
-        if recapture {
-            let bucket = draft_bucket_for(need);
-            if let Err(err) = capture_draft_graph(slot, device, bucket, token) {
-                tracing::warn!(
-                    "draft CUDA graph capture failed ({err}); falling back to eager draft for this request"
-                );
-                slot.draft_graph_disabled = true;
-                slot.draft_graph = None;
-            }
-        } else if slot.draft_graph_stale {
-            // Reuse the captured graph: copy this request's KV prefix into its
-            // fixed buffers and reset the device position slot.
-            match draft_prefix(slot, slot.kv_len) {
-                Ok(prefix) => {
-                    let res = (|| -> anyhow::Result<()> {
-                        let g = slot.draft_graph.as_ref().expect("draft graph present");
-                        if let Some(rows) = prefix.as_deref() {
-                            write_graph_prefix(g, rows, slot.kv_len, device)?;
-                        }
-                        let kv = g.kv.clone();
-                        let pos = g.pos.clone();
-                        slot.model.set_kv_cache_layers(kv)?;
-                        set_pos_slot(&pos, slot.kv_len, device)?;
-                        slot.draft_graph_stale = false;
-                        Ok(())
-                    })();
-                    if let Err(err) = res {
-                        tracing::warn!(
-                            "draft CUDA graph prefix load failed ({err}); falling back to eager draft for this request"
-                        );
-                        slot.draft_graph_disabled = true;
-                        restore_draft_eager(slot, prefix)?;
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        "draft CUDA graph prefix read failed ({err}); falling back to eager draft for this request"
-                    );
-                    slot.draft_graph_disabled = true;
-                }
-            }
-        }
-        if !slot.draft_graph_disabled && std::env::var_os("VELOX_GRAPH_CAPTURE_ONLY").is_some() {
-            let prefix = draft_prefix(slot, slot.kv_len)?;
-            slot.draft_graph = None;
-            slot.draft_graph_disabled = true;
-            restore_draft_eager(slot, prefix)?;
-        }
-        if !slot.draft_graph_disabled {
-            match replay_draft_graph(slot, device, token) {
-                Ok(logits) => {
-                    slot.kv_len += 1;
-                    slot.last_logits = Some(logits.clone());
-                    return Ok(logits);
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        "draft CUDA graph replay failed ({err}); falling back to eager draft for this request"
-                    );
-                    slot.draft_graph_disabled = true;
-                    let prefix = draft_prefix(slot, slot.kv_len).ok().flatten();
-                    slot.draft_graph = None;
-                    restore_draft_eager(slot, prefix)?;
-                }
-            }
-        }
-    }
-    decode_one(slot, device, "draft", token)
-}
-
 /// One-hot greedy distribution over the full vocab.
 fn greedy_one_hot(logits: &[f32]) -> Vec<f32> {
     let best = argmax_f32(logits) as usize;
@@ -1674,278 +1764,8 @@ fn greedy_one_hot(logits: &[f32]) -> Vec<f32> {
     v
 }
 
-/// Target verify: one forward pass over `pending` (if any) plus the K draft
-/// tokens. Returns greedy (temperature 0) one-hot target distributions over
-/// the full vocab: K draft positions plus the bonus position (K+1 vectors).
-fn job_target_verify(
-    state: &mut WorkerState,
-    pending: Option<u32>,
-    drafts: &[u32],
-) -> anyhow::Result<Vec<Vec<f32>>> {
-    let device = state.device.clone();
-    let slot = state
-        .target
-        .as_mut()
-        .ok_or_else(|| anyhow::anyhow!("target model not loaded"))?;
-    let prefix_logits = slot.last_logits.clone();
-    let mut seq: Vec<u32> = Vec::with_capacity(drafts.len() + usize::from(pending.is_some()));
-    if let Some(p) = pending {
-        seq.push(p);
-    }
-    seq.extend_from_slice(drafts);
-    let k = drafts.len();
-    let verify_started = Instant::now();
-    let rows: Vec<Vec<f32>> = if seq.is_empty() {
-        Vec::new()
-    } else {
-        // Target allocations use a private pool, separate from the default
-        // pool where the draft graph's memory nodes live.
-        let real_len = seq.len();
-        let kv_before = slot.kv_len;
-        let pool_guard = enter_pool(slot, &device).ok().flatten();
-        let computed = (|| -> anyhow::Result<(Vec<f32>, usize)> {
-            let input = Tensor::new(seq.as_slice(), &device)?.unsqueeze(0)?;
-            let logits = slot.model.forward_verify(&input, slot.kv_len)?;
-            slot.kv_len += real_len;
-            let vocab = logits.dims().last().copied().unwrap_or(0);
-            let flat = logits
-                .flatten_all()?
-                .to_dtype(DType::F32)?
-                .to_vec1::<f32>()?;
-            Ok((flat, vocab))
-        })();
-        leave_pool(pool_guard);
-        let (flat, vocab) = computed?;
-        if let Some(idx) = flat.iter().position(|v| !v.is_finite()) {
-            let row = if vocab > 0 { idx / vocab } else { 0 };
-            let col = if vocab > 0 { idx % vocab } else { 0 };
-            tracing::warn!(
-                "target verify non-finite logits at row={row} col={col} value={} seq_len={real_len} kv_len_before={kv_before} pending={:?} drafts={:?}",
-                flat[idx], pending, drafts
-            );
-        }
-        let mut rows = Vec::with_capacity(real_len);
-        if vocab > 0 {
-            for chunk in flat.chunks(vocab).take(real_len) {
-                if std::env::var_os("VELOX_PARITY_LOG").is_some() {
-                    let (i1, v1, i2, v2) = top2(chunk);
-                    tracing::info!(
-                        target: "parity_log",
-                        "verify top1_id={i1} top1={v1:.6} top2_id={i2} top2={v2:.6} gap={:.6e}",
-                        v1 - v2
-                    );
-                }
-                rows.push(chunk.to_vec());
-            }
-        }
-        if let Some(last) = rows.last() {
-            slot.last_logits = Some(last.clone());
-        }
-        rows
-    };
-    if std::env::var_os("VELOX_SPEC_PROFILE").is_some() {
-        tracing::info!(
-            "target_verify compute_ms={:.1} seq_len={}",
-            verify_started.elapsed().as_secs_f64() * 1000.0,
-            seq.len()
-        );
-    }
-    let mut dists = Vec::with_capacity(k + 1);
-    if pending.is_none() {
-        let pl = prefix_logits
-            .ok_or_else(|| anyhow::anyhow!("target KV not primed; call fill first"))?;
-        dists.push(greedy_one_hot(&pl));
-        for row in rows.iter().take(k) {
-            dists.push(greedy_one_hot(row));
-        }
-    } else {
-        for row in &rows {
-            dists.push(greedy_one_hot(row));
-        }
-    }
-    Ok(dists)
-}
-
-/// Draft side of the real engine. Each `draft_step` decodes one greedy token
-/// from the draft model and advances the draft KV cache.
-/// Run the whole draft loop (pending feed + K autoregressive steps) on the
-/// worker thread in one job so a round needs one channel round trip.
-fn job_draft_batch(
-    state: &mut WorkerState,
-    pending: Option<u32>,
-    k: usize,
-) -> anyhow::Result<Vec<(u32, Vec<f32>)>> {
-    let started = Instant::now();
-    if let Some(p) = pending {
-        job_feed(state, ModelSlot::Draft, p)?;
-    }
-    let mut out = Vec::with_capacity(k);
-    for _ in 0..k {
-        out.push(job_draft_step(state)?);
-    }
-    if std::env::var_os("VELOX_SPEC_PROFILE").is_some() {
-        tracing::info!(
-            "draft_batch compute_ms={:.1} k={}",
-            started.elapsed().as_secs_f64() * 1000.0,
-            k
-        );
-    }
-    Ok(out)
-}
-
-struct RealDraft {
-    inner: Arc<GgufInner>,
-    pending: Option<u32>,
-    k: usize,
-    fetched: bool,
-    cache: Vec<(u32, Vec<f32>)>,
-    error: Option<String>,
-    job_us: u128,
-}
-
-impl DraftLike for RealDraft {
-    fn draft_step(&mut self) -> Vec<(u32, Vec<f32>)> {
-        if !self.fetched {
-            self.fetched = true;
-            let pending = self.pending;
-            let k = self.k;
-            let started = Instant::now();
-            let res = self
-                .inner
-                .run_job(move |state| job_draft_batch(state, pending, k));
-            let elapsed = started.elapsed().as_micros();
-            self.job_us += elapsed;
-            if std::env::var_os("VELOX_SPEC_PROFILE").is_some() {
-                tracing::info!("draft_batch roundtrip_ms={:.1}", elapsed as f64 / 1000.0);
-            }
-            match res {
-                Ok(batch) => self.cache = batch,
-                Err(err) => {
-                    self.error = Some(format!("draft batch failed: {err}"));
-                    return Vec::new();
-                }
-            }
-        }
-        if self.cache.is_empty() {
-            Vec::new()
-        } else {
-            vec![self.cache.remove(0)]
-        }
-    }
-}
-
-/// Target side of the real engine. `verify` runs one forward pass over the
-/// pending token (if any) plus the K draft tokens and returns greedy one-hot
-/// target distributions for the K draft positions plus the bonus position.
-struct RealTarget {
-    inner: Arc<GgufInner>,
-    pending: Option<u32>,
-    error: Option<String>,
-    verify_us: u128,
-}
-
-impl TargetLike for RealTarget {
-    fn verify(&mut self, tokens: &[u32]) -> Vec<Vec<f32>> {
-        let pending = self.pending;
-        let tokens = tokens.to_vec();
-        let started = Instant::now();
-        let res = self
-            .inner
-            .run_job(move |state| job_target_verify(state, pending, &tokens));
-        let elapsed = started.elapsed().as_micros();
-        self.verify_us += elapsed;
-        if std::env::var_os("VELOX_IO_PROFILE").is_some() {
-            tracing::info!("io_roundtrip target verify us={elapsed}");
-        }
-        match res {
-            Ok(dists) => dists,
-            Err(err) => {
-                self.error = Some(format!("target verify failed: {err}"));
-                Vec::new()
-            }
-        }
-    }
-}
-
-struct RoundOutcome {
-    tokens: Vec<u32>,
-    accept_rate: f32,
-    k_before: usize,
-    new_kv_len: usize,
-    new_pending: Option<u32>,
-}
-
-/// Run one speculative round: draft proposes K tokens, target verifies them
-/// in one pass, the accepted tokens are emitted, and both KV caches are
-/// truncated to the accepted prefix.
-fn speculative_round(
-    inner: &Arc<GgufInner>,
-    cfg: &mut SpecConfig,
-    rng: &mut Rng,
-    pending: Option<u32>,
-    kv_len: usize,
-) -> anyhow::Result<RoundOutcome> {
-    let k_before = cfg.k;
-    let mut draft = RealDraft {
-        inner: inner.clone(),
-        pending,
-        k: k_before,
-        fetched: false,
-        cache: Vec::new(),
-        error: None,
-        job_us: 0,
-    };
-    let mut target = RealTarget {
-        inner: inner.clone(),
-        pending,
-        error: None,
-        verify_us: 0,
-    };
-    let result = speculative_decode(&mut draft, &mut target, cfg, rng);
-    if let Some(err) = draft.error.take() {
-        anyhow::bail!("{err}");
-    }
-    if let Some(err) = target.error.take() {
-        anyhow::bail!("{err}");
-    }
-    if result.tokens.is_empty() {
-        anyhow::bail!("speculative round produced no tokens");
-    }
-    if result.target_passes != 1 {
-        anyhow::bail!(
-            "expected 1 target pass per round, got {}",
-            result.target_passes
-        );
-    }
-    let accepted = result.tokens.len() - 1;
-    let base = kv_len + usize::from(pending.is_some());
-    let new_kv_len = base + accepted;
-    let trunc_started = Instant::now();
-    for which in [ModelSlot::Target, ModelSlot::Draft] {
-        inner.run_job(move |state| job_truncate(state, which, new_kv_len))?;
-    }
-    let truncate_us = trunc_started.elapsed().as_micros();
-    if std::env::var_os("VELOX_SPEC_PROFILE").is_some() {
-        tracing::info!(
-            "spec round: k={} emitted={} draft_ms={:.1} target_verify_ms={:.1} truncate_ms={:.1}",
-            k_before,
-            result.tokens.len(),
-            draft.job_us as f64 / 1000.0,
-            target.verify_us as f64 / 1000.0,
-            truncate_us as f64 / 1000.0
-        );
-    }
-    let new_pending = result.tokens.last().copied();
-    Ok(RoundOutcome {
-        tokens: result.tokens,
-        accept_rate: result.accept_rate,
-        k_before,
-        new_kv_len,
-        new_pending,
-    })
-}
-
 /// When VELOX_DUMP_IDS is set, log every emitted token id (for parity checks).
+#[allow(dead_code)]
 fn log_token_id(id: u32) {
     if std::env::var_os("VELOX_DUMP_IDS").is_some() {
         tracing::info!(target: "velox_dump", "token_id {id}");

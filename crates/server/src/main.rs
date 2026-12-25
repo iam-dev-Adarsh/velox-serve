@@ -13,15 +13,14 @@ use clap::Parser;
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
-use tokio::sync::Semaphore;
 use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use tower_http::cors::{Any, CorsLayer};
 
-use velox_engine::{Engine, GgufEngine, GgufInner};
+use velox_engine::{GgufEngine, GgufInner};
 
-/// Creates one engine handle per request, sharing weights across requests.
-pub type EngineFactory = Arc<dyn Fn() -> Box<dyn Engine> + Send + Sync>;
+/// Real GGUF engine shared state plus the draft lookahead for the scheduler.
+pub type RealEngine = (Arc<GgufInner>, usize);
 
 /// Default GGUF model path, relative to the repo root.
 const DEFAULT_MODEL: &str = "models/qwen2.5-0.5b-instruct-q4_k_m.gguf";
@@ -87,7 +86,8 @@ async fn main() -> Result<()> {
     let draft_model = args.draft_model.clone();
 
     let mut loaded_tokenizer: Option<Arc<tokenizers::Tokenizer>> = None;
-    let engine_factory: Option<EngineFactory> = model.filter(|_| !args.fake).map(|model_path| {
+    let mut real_engine: Option<RealEngine> = None;
+    if let Some(model_path) = model.filter(|_| !args.fake) {
         let tokenizer_path = args.tokenizer.clone().unwrap_or_else(|| {
             let sibling = model_path
                 .parent()
@@ -120,41 +120,49 @@ async fn main() -> Result<()> {
         );
         let shared: Arc<GgufInner> =
             GgufEngine::shared_with_draft(&model_path, &tokenizer_path, draft_path.as_deref());
-        let draft_k = args.draft_k;
-        let factory: EngineFactory =
-            Arc::new(move || Box::new(GgufEngine::session_with_k(&shared, draft_k)));
-        factory
-    });
-    if engine_factory.is_none() {
+        if let Err(err) = shared.ensure_ready() {
+            tracing::error!("engine init failed: {err}");
+        }
+        real_engine = Some((shared, args.draft_k));
+    } else {
         info!(
             "engine: FakeEngine (no GGUF model at {}; pass --model <path> for real inference)",
             DEFAULT_MODEL
         );
     }
 
-    // Continuous batching scheduler on the FakeEngine path (no GGUF model or
-    // --fake). The GGUF engine path stays on the serialized single-model stream.
-    let (scheduler, scheduler_metrics) = if engine_factory.is_none() {
-        let (tx, rx) = tokio::sync::mpsc::channel(64);
-        let sched_metrics = Arc::new(scheduler::SchedulerMetrics::default());
-        let config = scheduler::SchedulerConfig::default();
-        let sched = scheduler::Scheduler::new(
-            config,
-            rx,
-            Box::new(scheduler::FakeSeqModel),
-            sched_metrics.clone(),
-        );
-        tokio::spawn(sched.run());
-        info!(
-            "scheduler: continuous batching active (max {} sequences, {} token context, {} KV blocks)",
-            scheduler::MAX_RUNNING,
-            scheduler::MAX_CONTEXT,
-            config.total_blocks
-        );
-        (Some(tx), Some(sched_metrics))
-    } else {
-        (None, None)
-    };
+    // One continuous batching scheduler runs both the fake and the real GGUF
+    // engine. Each running sequence has its own KV state; the block pool and
+    // preemption limit concurrency.
+    let (model_box, config): (Box<dyn scheduler::SequenceModel>, scheduler::SchedulerConfig) =
+        if let Some((shared, draft_k)) = real_engine {
+            let budget = shared.kv_block_budget();
+            let cfg = scheduler::SchedulerConfig {
+                total_blocks: budget,
+                ..Default::default()
+            };
+            info!(
+                "scheduler: real GGUF engine, KV budget {budget} blocks ({} tokens, draft_k {draft_k})",
+                budget * scheduler::BLOCK_TOKENS
+            );
+            (
+                Box::new(scheduler::GgufSeqModel::new(shared, draft_k)),
+                cfg,
+            )
+        } else {
+            (Box::new(scheduler::FakeSeqModel), scheduler::SchedulerConfig::default())
+        };
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    let sched_metrics = Arc::new(scheduler::SchedulerMetrics::default());
+    let sched = scheduler::Scheduler::new(config, rx, model_box, sched_metrics.clone());
+    tokio::spawn(sched.run());
+    info!(
+        "scheduler: continuous batching active (max {} sequences, {} token context, {} KV blocks)",
+        scheduler::MAX_RUNNING,
+        scheduler::MAX_CONTEXT,
+        config.total_blocks
+    );
+    let (scheduler, scheduler_metrics) = (Some(tx), Some(sched_metrics));
 
     let metrics = Arc::new(metrics::Metrics::default());
 
@@ -184,12 +192,10 @@ async fn main() -> Result<()> {
         .allow_headers(Any);
 
     let state = Arc::new(ServerState {
-        engine_factory,
         scheduler,
         scheduler_metrics,
         metrics: metrics.clone(),
         tokenizer: loaded_tokenizer,
-        engine_slots: Arc::new(Semaphore::new(scheduler::MAX_RUNNING)),
         next_seq: AtomicU64::new(1),
     });
 
@@ -223,11 +229,9 @@ async fn main() -> Result<()> {
 }
 
 pub struct ServerState {
-    pub engine_factory: Option<EngineFactory>,
     pub scheduler: Option<tokio::sync::mpsc::Sender<scheduler::SchedulerCommand>>,
     pub scheduler_metrics: Option<Arc<scheduler::SchedulerMetrics>>,
     pub metrics: Arc<metrics::Metrics>,
     pub tokenizer: Option<Arc<tokenizers::Tokenizer>>,
-    pub engine_slots: Arc<Semaphore>,
     pub next_seq: AtomicU64,
 }

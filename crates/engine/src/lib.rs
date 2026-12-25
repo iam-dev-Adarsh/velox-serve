@@ -6,7 +6,7 @@ pub mod gguf;
 pub mod kv_cache;
 pub mod qwen2;
 pub mod speculative;
-pub use gguf::{gpu_vram_gb, GgufEngine, GgufInner, ModelSlot};
+pub use gguf::{gpu_vram_gb, GgufEngine, GgufInner, GgufSequence};
 pub use speculative::{
     adapt_k, rejection_step, sample_residual, speculative_decode, DraftLike, RejectOutcome, Rng,
     SpecConfig, SpecResult, TargetLike,

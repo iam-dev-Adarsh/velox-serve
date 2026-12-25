@@ -8,7 +8,6 @@ use std::convert::Infallible;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use velox_engine::{Engine, FakeEngine};
 
 use super::metrics::prometheus_response;
 use super::openai::{
@@ -16,7 +15,6 @@ use super::openai::{
     parse_chat_request, prompt_token_count, resolved_max_tokens, validate_context,
 };
 use super::pacing::{self, GenEvent};
-use super::scheduler::MAX_RUNNING;
 use super::auth::TenantId;
 
 /// OpenAI-compatible chat completions: stream (SSE chunks) or non-stream JSON.
@@ -36,8 +34,7 @@ pub async fn chat_completions(
         Err(e) => return e.into_response(),
     };
     let max_tokens = resolved_max_tokens(&req);
-    let scheduler_path = state.scheduler.is_some();
-    let prompt_tokens = prompt_token_count(&req, state.tokenizer.as_deref(), scheduler_path);
+    let prompt_tokens = prompt_token_count(&req, state.tokenizer.as_deref());
     if let Err(e) = validate_context(prompt_tokens, max_tokens, MAX_CONTEXT_TOKENS) {
         return e.into_response();
     }
@@ -61,27 +58,14 @@ pub async fn chat_completions(
         preview
     );
 
-    // Concurrent sequence limit: the scheduler queues beyond MAX_RUNNING; the
-    // engine path waits on a 16-permit semaphore, so no 17th sequence starts.
-    let permit = if scheduler_path {
-        None
-    } else {
-        match state.engine_slots.clone().acquire_owned().await {
-            Ok(p) => Some(p),
-            Err(_) => return ApiError::bad_request("server is shutting down").into_response(),
-        }
+    // Both the fake and the real GGUF engine run through the scheduler. The
+    // scheduler queues beyond MAX_RUNNING and limits running sequences by the
+    // KV block pool (preempting when the pool is full).
+    let Some(scheduler) = state.scheduler.clone() else {
+        return ApiError::bad_request("scheduler is not running").into_response();
     };
-
-    let gen = if let Some(scheduler) = state.scheduler.clone() {
-        let id = state.next_seq.fetch_add(1, Ordering::Relaxed);
-        pacing::scheduler_generation(scheduler, id, &req, max_tokens)
-    } else {
-        let engine: Box<dyn Engine> = match &state.engine_factory {
-            Some(factory) => factory(),
-            None => Box::new(FakeEngine::new("FakeEngine (vertical slice — no GPU)")),
-        };
-        pacing::engine_generation(engine, req.clone(), max_tokens)
-    };
+    let id = state.next_seq.fetch_add(1, Ordering::Relaxed);
+    let gen = pacing::scheduler_generation(scheduler, id, &req, max_tokens);
 
     let id = new_completion_id();
     let created = created_now();
@@ -93,7 +77,6 @@ pub async fn chat_completions(
         let (out_tx, out_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
         let mut gen_rx = gen.rx;
         tokio::spawn(async move {
-            let _permit = permit;
             let mut role_sent = false;
             loop {
                 let ev = tokio::select! {
@@ -145,7 +128,6 @@ pub async fn chat_completions(
     }
 
     // Non-streaming: drain the same generation stream and build the object.
-    let _permit = permit;
     let _guard = gen.guard;
     let mut gen_rx = gen.rx;
     let mut content = String::new();
@@ -159,6 +141,9 @@ pub async fn chat_completions(
         }
     }
     if let Some(msg) = error {
+        if msg.contains("max context") {
+            return ApiError::bad_request_code(msg, "context_length_exceeded").into_response();
+        }
         return ApiError::bad_request(msg).into_response();
     }
     let Some(res) = result else {
@@ -185,22 +170,19 @@ pub async fn health() -> Json<serde_json::Value> {
     }))
 }
 
-/// GET /metrics in Prometheus text exposition format.
+/// GET /metrics in Prometheus text exposition format. Blocks and active
+/// sequences come from the scheduler, so they reflect real traffic.
 pub async fn metrics(State(state): State<Arc<super::ServerState>>) -> Response {
-    let (used, free, active) = if let Some(m) = &state.scheduler_metrics {
-        let s = m.snapshot();
-        (
-            Some(s.total_blocks.saturating_sub(s.free_blocks)),
-            Some(s.free_blocks),
-            s.running,
-        )
-    } else {
-        let active = MAX_RUNNING.saturating_sub(state.engine_slots.available_permits());
-        let tele = state.engine_factory.as_ref().map(|factory| factory().telemetry());
-        match tele {
-            Some(t) => (t.kv_blocks_used, t.kv_blocks_free, active),
-            None => (None, None, active),
+    let (used, free, active) = match &state.scheduler_metrics {
+        Some(m) => {
+            let s = m.snapshot();
+            (
+                Some(s.total_blocks.saturating_sub(s.free_blocks)),
+                Some(s.free_blocks),
+                s.running,
+            )
         }
+        None => (None, None, 0),
     };
     let body = state.metrics.render(used, free, active);
     prometheus_response(body)
@@ -229,12 +211,10 @@ mod tests {
         );
         tokio::spawn(sched.run());
         Arc::new(crate::ServerState {
-            engine_factory: None,
             scheduler: Some(tx),
             scheduler_metrics: Some(sched_metrics),
             metrics: Arc::new(Metrics::default()),
             tokenizer: None,
-            engine_slots: Arc::new(tokio::sync::Semaphore::new(MAX_RUNNING)),
             next_seq: std::sync::atomic::AtomicU64::new(1),
         })
     }

@@ -176,7 +176,7 @@ From `ui/`:
 npm run dev
 ```
 
-Open `http://localhost:3000`. Set `NEXT_PUBLIC_API_URL` to the server base URL if you want the dashboard to hit a live server; otherwise it falls back to replay telemetry.
+Open `http://localhost:3000`. Set `NEXT_PUBLIC_API_URL` to the server base URL if you want the dashboard to hit a live server; otherwise it falls back to replay telemetry. Set `NEXT_PUBLIC_API_KEY` to a tenant key from `VELOX_API_KEYS` when server auth is on; the UI sends it as a Bearer token.
 
 ## Run the bench
 

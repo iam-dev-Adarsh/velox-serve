@@ -31,6 +31,13 @@ const PRESETS = [
 
 type ConnectionState = "live" | "replay";
 
+// Optional Bearer key for servers that enable per-tenant auth (VELOX_API_KEYS).
+const API_KEY = (process.env.NEXT_PUBLIC_API_KEY as string) || "";
+
+function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  return API_KEY ? { ...extra, Authorization: `Bearer ${API_KEY}` } : extra;
+}
+
 type LiveMetrics = {
   throughput_tok_per_s: string;
   ttft_ms: string;
@@ -176,7 +183,7 @@ function useCompletion(
 
       fetch(`${apiUrl}/v1/chat/completions`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           model: "Qwen2.5-3B-Instruct-Q4_K_M",
           messages: [{ role: "user", content: prompt }],
@@ -412,7 +419,7 @@ export default function Home() {
     }
     let active = true;
     const timer = setTimeout(() => {
-      fetch(`${apiUrl}/health`, { method: "GET" })
+      fetch(`${apiUrl}/health`, { method: "GET", headers: authHeaders() })
         .then((r) => {
           if (!r.ok) throw new Error(String(r.status));
           if (active) setConnection("live");

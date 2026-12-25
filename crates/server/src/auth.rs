@@ -1,49 +1,147 @@
-// Auth middleware: Bearer token check + typed Unauthorized response.
+// Per-tenant Bearer auth middleware.
+use axum::body::Body;
 use axum::extract::State;
 use axum::http::{header, Request};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::body::Body;
-use axum::http::StatusCode;
-use serde_json::json;
+use std::collections::HashMap;
+use std::sync::Arc;
 
-pub async fn require_auth(
-    State(token): State<Option<String>>,
-    req: Request<Body>,
-    next: Next,
-) -> Response {
-    if let Some(api_token) = token {
-        let supplied = req
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "));
-        if supplied != Some(api_token.as_str()) {
-            return Unauthorized.into_response();
-        }
-    }
-    next.run(req).await
+use super::metrics::Metrics;
+use super::openai::ApiError;
+
+/// Tenant id resolved from the API key for the current request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TenantId(pub String);
+
+/// Maps Bearer API keys to tenant ids.
+#[derive(Clone, Debug, Default)]
+pub struct AuthConfig {
+    token_to_tenant: HashMap<String, String>,
 }
 
-#[allow(dead_code)]
-struct Unauthorized;
+impl AuthConfig {
+    /// Build from `VELOX_API_KEYS` (`tenant:key` pairs split by commas) plus
+    /// the legacy `--api-token` flag (mapped to tenant `default`).
+    pub fn from_env(legacy_token: Option<String>) -> Self {
+        let raw = std::env::var("VELOX_API_KEYS").unwrap_or_default();
+        Self::parse(&raw, legacy_token.as_deref())
+    }
 
-impl IntoResponse for Unauthorized {
-    fn into_response(self) -> Response {
-        let body = Body::from(
-            serde_json::to_string(&json!({
-                "error": {
-                    "message": "Unauthorized",
-                    "type": "authentication_error",
-                    "code": 401,
-                }
-            }))
-            .unwrap(),
+    pub fn parse(keys: &str, legacy_token: Option<&str>) -> Self {
+        let mut token_to_tenant = HashMap::new();
+        for entry in keys.split(',') {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let Some((tenant, key)) = entry.split_once(':') else {
+                tracing::warn!("ignoring VELOX_API_KEYS entry without ':'");
+                continue;
+            };
+            let tenant = tenant.trim();
+            let key = key.trim();
+            if tenant.is_empty() || key.is_empty() {
+                tracing::warn!("ignoring VELOX_API_KEYS entry with empty tenant or key");
+                continue;
+            }
+            token_to_tenant.insert(key.to_string(), tenant.to_string());
+        }
+        if let Some(token) = legacy_token {
+            let token = token.trim();
+            if !token.is_empty() {
+                token_to_tenant.insert(token.to_string(), "default".to_string());
+            }
+        }
+        Self { token_to_tenant }
+    }
+
+    pub fn requires_auth(&self) -> bool {
+        !self.token_to_tenant.is_empty()
+    }
+
+    pub fn tenant_count(&self) -> usize {
+        let mut tenants: Vec<&String> = self.token_to_tenant.values().collect();
+        tenants.sort();
+        tenants.dedup();
+        tenants.len()
+    }
+
+    /// Resolve an Authorization header value to a tenant id. Returns None when
+    /// the key is missing or wrong while auth is required.
+    pub fn resolve(&self, authorization: Option<&str>) -> Option<String> {
+        if !self.requires_auth() {
+            return Some("anonymous".to_string());
+        }
+        let supplied = authorization
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        supplied.and_then(|key| self.token_to_tenant.get(key).cloned())
+    }
+}
+
+pub struct AuthState {
+    pub config: AuthConfig,
+    pub metrics: Arc<Metrics>,
+}
+
+pub async fn require_auth(
+    State(state): State<Arc<AuthState>>,
+    mut req: Request<Body>,
+    next: Next,
+) -> Response {
+    let supplied = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    match state.config.resolve(supplied) {
+        Some(tenant) => {
+            req.extensions_mut().insert(TenantId(tenant));
+            next.run(req).await
+        }
+        None => {
+            state.metrics.record_request("unknown", 401);
+            ApiError::unauthorized("Incorrect API key provided.").into_response()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_tenant_key_pairs_and_legacy_token() {
+        let cfg = AuthConfig::parse(" acme:key-a, beta:key-b ,bad-entry,, :x", Some("legacy"));
+        assert_eq!(cfg.resolve(Some("Bearer key-a")).as_deref(), Some("acme"));
+        assert_eq!(cfg.resolve(Some("Bearer key-b")).as_deref(), Some("beta"));
+        assert_eq!(
+            cfg.resolve(Some("Bearer legacy")).as_deref(),
+            Some("default")
         );
-        let mut resp = Response::new(body);
-        *resp.status_mut() = StatusCode::UNAUTHORIZED;
-        resp.headers_mut()
-            .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
-        resp
+        assert_eq!(cfg.resolve(Some("Bearer nope")), None);
+        assert_eq!(cfg.resolve(None), None);
+        assert_eq!(cfg.resolve(Some("key-a")), None);
+        assert!(cfg.requires_auth());
+        assert_eq!(cfg.tenant_count(), 3);
+    }
+
+    #[test]
+    fn no_keys_allows_anonymous() {
+        let cfg = AuthConfig::parse("", None);
+        assert!(!cfg.requires_auth());
+        assert_eq!(cfg.resolve(None).as_deref(), Some("anonymous"));
+        assert_eq!(
+            cfg.resolve(Some("Bearer anything")).as_deref(),
+            Some("anonymous")
+        );
+    }
+
+    #[test]
+    fn legacy_token_alone_still_works() {
+        let cfg = AuthConfig::parse("", Some("secret"));
+        assert_eq!(cfg.resolve(Some("Bearer secret")).as_deref(), Some("default"));
+        assert_eq!(cfg.resolve(Some("Bearer wrong")), None);
     }
 }

@@ -41,6 +41,7 @@ pub trait SequenceModel: Send + 'static {
 
 pub enum SchedulerCommand {
     Submit {
+        id: u64,
         prompt: String,
         max_tokens: usize,
         /// Larger value = more important. The lowest priority sequence is
@@ -49,6 +50,9 @@ pub enum SchedulerCommand {
         /// Per-sequence bounded channel back to its SSE stream.
         reply: mpsc::Sender<SeqEvent>,
     },
+    /// Stop one sequence (client disconnect or explicit cancel) and free its
+    /// KV blocks on the next scheduler iteration.
+    Cancel { id: u64 },
 }
 
 /// Events the scheduler sends to one sequence's SSE stream.
@@ -72,7 +76,7 @@ impl Default for SchedulerConfig {
         Self {
             max_running: MAX_RUNNING,
             max_context: MAX_CONTEXT,
-            total_blocks: 64,
+            total_blocks: 128,
             preempt_threshold: 2,
         }
     }
@@ -116,6 +120,7 @@ impl SchedulerMetrics {
 }
 
 struct Waiting {
+    id: u64,
     seq: Box<dyn Sequence>,
     reply: mpsc::Sender<SeqEvent>,
     priority: i64,
@@ -124,6 +129,7 @@ struct Waiting {
 }
 
 struct Running {
+    id: u64,
     seq: Box<dyn Sequence>,
     reply: mpsc::Sender<SeqEvent>,
     priority: i64,
@@ -221,49 +227,78 @@ impl Scheduler {
     }
 
     fn handle_command(&mut self, cmd: SchedulerCommand) {
-        let SchedulerCommand::Submit {
-            prompt,
-            max_tokens,
-            priority,
-            reply,
-        } = cmd;
-        let max_tokens = max_tokens.max(1);
-        let mut seq = self.model.start(&prompt, max_tokens);
-        let context = seq.context_tokens();
+        match cmd {
+            SchedulerCommand::Cancel { id } => {
+                self.cancel(id);
+            }
+            SchedulerCommand::Submit {
+                id,
+                prompt,
+                max_tokens,
+                priority,
+                reply,
+            } => {
+                let max_tokens = max_tokens.max(1);
+                let mut seq = self.model.start(&prompt, max_tokens);
+                let context = seq.context_tokens();
 
-        // Clean rejection: over the context limit or larger than the pool.
-        if context + max_tokens > self.config.max_context {
-            self.rejected_total += 1;
-            let _ = reply.try_send(SeqEvent::Error(format!(
-                "context length {} exceeds max context {} tokens",
-                context + max_tokens,
-                self.config.max_context
-            )));
-            return;
-        }
-        let worst_case_blocks = blocks_for(context + max_tokens);
-        if worst_case_blocks > self.config.total_blocks {
-            self.rejected_total += 1;
-            let _ = reply.try_send(SeqEvent::Error(format!(
-                "request needs {worst_case_blocks} KV blocks, pool has {}",
-                self.config.total_blocks
-            )));
-            return;
-        }
+                // Clean rejection: over the context limit or larger than the pool.
+                if context + max_tokens > self.config.max_context {
+                    self.rejected_total += 1;
+                    let _ = reply.try_send(SeqEvent::Error(format!(
+                        "context length {} exceeds max context {} tokens",
+                        context + max_tokens,
+                        self.config.max_context
+                    )));
+                    return;
+                }
+                let worst_case_blocks = blocks_for(context + max_tokens);
+                if worst_case_blocks > self.config.total_blocks {
+                    self.rejected_total += 1;
+                    let _ = reply.try_send(SeqEvent::Error(format!(
+                        "request needs {worst_case_blocks} KV blocks, pool has {}",
+                        self.config.total_blocks
+                    )));
+                    return;
+                }
 
-        self.waiting.push_back(Waiting {
-            seq,
-            reply,
-            priority,
-            max_tokens,
-            produced: 0,
-        });
+                self.waiting.push_back(Waiting {
+                    id,
+                    seq,
+                    reply,
+                    priority,
+                    max_tokens,
+                    produced: 0,
+                });
+            }
+        }
+    }
+
+    /// Remove a sequence from waiting or running and return its blocks to the
+    /// pool immediately (used for client disconnect and explicit cancel).
+    fn cancel(&mut self, id: u64) {
+        if let Some(pos) = self.waiting.iter().position(|w| w.id == id) {
+            self.waiting.remove(pos);
+        }
+        if let Some(pos) = self.running.iter().position(|r| r.id == id) {
+            let r = self.running.remove(pos);
+            self.free_blocks += r.blocks;
+        }
     }
 
     /// One scheduler iteration: preempt if tight, admit waiting work, then
     /// run one decode step for every running sequence.
     async fn iteration(&mut self) {
         self.tick += 1;
+
+        // Drop waiting requests whose client already disconnected.
+        while let Some(front) = self.waiting.front() {
+            if front.reply.is_closed() {
+                self.waiting.pop_front();
+            } else {
+                break;
+            }
+        }
 
         // 1. Pool tight: preempt the lowest priority sequence (LRU tie-break).
         while self.free_blocks < self.config.preempt_threshold && self.running.len() > 1 {
@@ -289,6 +324,7 @@ impl Scheduler {
             let w = self.waiting.pop_front().expect("front exists");
             self.free_blocks -= needed;
             self.running.push(Running {
+                id: w.id,
                 seq: w.seq,
                 reply: w.reply,
                 priority: w.priority,
@@ -302,6 +338,12 @@ impl Scheduler {
         // 3. One decode step for all running sequences together.
         let mut i = 0;
         while i < self.running.len() {
+            // A disconnected client closes its reply channel. Free its KV
+            // blocks before this iteration's decode step.
+            if self.running[i].reply.is_closed() {
+                self.finish_running(i);
+                continue;
+            }
             let needed = blocks_for(self.running[i].seq.context_tokens() + 1);
             if needed > self.running[i].blocks {
                 if self.free_blocks == 0 && self.running.len() > 1 {
@@ -402,6 +444,7 @@ impl Scheduler {
         self.free_blocks += r.blocks;
         self.preemptions += 1;
         self.waiting.push_front(Waiting {
+            id: r.id,
             seq: r.seq,
             reply: r.reply,
             priority: r.priority,
@@ -517,8 +560,11 @@ mod tests {
         max_tokens: usize,
         priority: i64,
     ) -> mpsc::Receiver<SeqEvent> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (reply_tx, reply_rx) = mpsc::channel(256);
         tx.send(SchedulerCommand::Submit {
+            id,
             prompt: prompt.to_string(),
             max_tokens,
             priority,
@@ -527,6 +573,138 @@ mod tests {
         .await
         .unwrap();
         reply_rx
+    }
+
+    async fn wait_for<F: Fn(&SchedulerSnapshot) -> bool>(
+        metrics: &Arc<SchedulerMetrics>,
+        cond: F,
+    ) -> SchedulerSnapshot {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let snap = metrics.snapshot();
+            if cond(&snap) {
+                return snap;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return snap;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn client_disconnect_frees_blocks_within_one_iteration() {
+        let (tx, metrics, handle) = spawn(SchedulerConfig::default());
+        let prompt = "one two three four five";
+        // Long request with a small reply channel: the scheduler blocks once
+        // the client stops reading, then the dropped receiver cancels it.
+        let reply = submit(&tx, prompt, 1000, 1).await;
+        let running = wait_for(&metrics, |s| s.running == 1).await;
+        assert_eq!(running.running, 1);
+        assert!(running.free_blocks < running.total_blocks);
+        drop(reply);
+        let after = wait_for(&metrics, |s| s.running == 0).await;
+        assert_eq!(after.running, 0);
+        assert_eq!(after.free_blocks, after.total_blocks);
+        assert_eq!(after.waiting, 0);
+        drop(tx);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn requests_beyond_max_running_queue_and_all_finish() {
+        let (tx, rx) = mpsc::channel(64);
+        let metrics = Arc::new(SchedulerMetrics::default());
+        let mut sched = Scheduler::new(
+            SchedulerConfig::default(),
+            rx,
+            Box::new(FakeSeqModel),
+            metrics,
+        );
+        let mut receivers = Vec::new();
+        for i in 0..17u64 {
+            let (reply_tx, reply_rx) = mpsc::channel(256);
+            receivers.push(reply_rx);
+            sched.handle_command(SchedulerCommand::Submit {
+                id: i + 1,
+                prompt: "one two three four five".to_string(),
+                max_tokens: 20,
+                priority: 1,
+                reply: reply_tx,
+            });
+        }
+        assert_eq!(sched.waiting.len(), 17);
+        sched.iteration().await;
+        // Only 16 sequences run at once; the 17th waits in the queue.
+        assert_eq!(sched.running.len(), MAX_RUNNING);
+        assert_eq!(sched.running.len(), 16);
+        assert_eq!(sched.waiting.len(), 1);
+        let mut guard = 0;
+        while !sched.running.is_empty() || !sched.waiting.is_empty() {
+            sched.iteration().await;
+            guard += 1;
+            assert!(guard < 1000, "scheduler did not drain");
+        }
+        assert_eq!(sched.finished_total, 17);
+        assert_eq!(sched.free_blocks, sched.config.total_blocks);
+        for mut reply_rx in receivers {
+            let mut tokens = 0usize;
+            while let Some(ev) = reply_rx.recv().await {
+                match ev {
+                    SeqEvent::Token(_) => tokens += 1,
+                    SeqEvent::Done => break,
+                    SeqEvent::Error(e) => panic!("unexpected error: {e}"),
+                }
+            }
+            assert_eq!(tokens, 20);
+        }
+        drop(tx);
+    }
+
+    #[test]
+    fn cancel_command_frees_blocks_for_running_and_waiting() {
+        let (tx, rx) = mpsc::channel(4);
+        let metrics = Arc::new(SchedulerMetrics::default());
+        let mut sched = Scheduler::new(
+            SchedulerConfig::default(),
+            rx,
+            Box::new(FakeSeqModel),
+            metrics,
+        );
+        // Waiting sequence: cancel removes it from the queue.
+        let (r1, _rx1) = mpsc::channel(4);
+        sched.handle_command(SchedulerCommand::Submit {
+            id: 1,
+            prompt: "a b c".to_string(),
+            max_tokens: 100,
+            priority: 1,
+            reply: r1,
+        });
+        assert_eq!(sched.waiting.len(), 1);
+        sched.handle_command(SchedulerCommand::Cancel { id: 1 });
+        assert!(sched.waiting.is_empty());
+        assert_eq!(sched.free_blocks, sched.config.total_blocks);
+
+        // Running sequence using 3 blocks: cancel frees them immediately.
+        let mut model = FakeSeqModel;
+        let seq = model.start("a b c", 1000);
+        let (r2, _rx2) = mpsc::channel(4);
+        sched.running.push(Running {
+            id: 2,
+            seq,
+            reply: r2,
+            priority: 1,
+            max_tokens: 1000,
+            produced: 0,
+            blocks: 3,
+            last_step: 0,
+        });
+        sched.free_blocks -= 3;
+        assert_eq!(sched.free_blocks, sched.config.total_blocks - 3);
+        sched.handle_command(SchedulerCommand::Cancel { id: 2 });
+        assert!(sched.running.is_empty());
+        assert_eq!(sched.free_blocks, sched.config.total_blocks);
+        drop(tx);
     }
 
     async fn collect(mut rx: mpsc::Receiver<SeqEvent>) -> (Vec<String>, Option<String>) {

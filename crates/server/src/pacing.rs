@@ -1,38 +1,112 @@
-// Per-request SSE streaming helper. Returns an axum 0.7.9 Sse-compatible stream
-// of Event items so the handler can build an Sse response.
+// Shared generation streams. Both the GGUF engine path and the FakeEngine
+// scheduler path produce the same `GenEvent` stream, which the HTTP handler
+// turns into OpenAI SSE chunks or a non-streaming completion object.
 use std::pin::Pin;
-use tokio_stream::{Stream, wrappers::ReceiverStream};
+use std::task::{Context, Poll};
+use std::time::Instant;
 use tokio::sync::mpsc;
-use axum::response::sse::Event;
-use std::convert::Infallible;
-use velox_engine::{Engine, EngineState};
+use tokio_stream::{Stream, wrappers::ReceiverStream};
 use velox_common::ChatCompletionRequest;
+use velox_engine::{Engine, EngineState};
 
-pub fn stream_completion(
-    engine: Box<dyn Engine>,
+use super::metrics::Metrics;
+use super::scheduler::{SchedulerCommand, SeqEvent};
+
+/// Generation stats carried in the terminal event.
+#[derive(Clone, Debug, Default)]
+pub struct GenResult {
+    pub finish_reason: String,
+    pub tokens: usize,
+    pub ttft_secs: f64,
+    pub elapsed_secs: f64,
+    pub accept_rate: Option<f32>,
+    pub speedup: Option<f32>,
+    pub kv_blocks_used: Option<usize>,
+    pub kv_blocks_free: Option<usize>,
+}
+
+pub enum GenEvent {
+    Token(String),
+    Error(String),
+    Done(GenResult),
+}
+
+/// Cancel a scheduler sequence when the HTTP stream is dropped.
+pub struct CancelGuard {
+    tx: Option<mpsc::Sender<SchedulerCommand>>,
+    id: u64,
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(SchedulerCommand::Cancel { id: self.id });
+        }
+    }
+}
+
+pub struct GenHandle {
+    pub rx: mpsc::Receiver<GenEvent>,
+    pub guard: Option<CancelGuard>,
+}
+
+/// Wrap a stream so dropping it drops the cancel guard.
+pub struct GuardedStream<S> {
+    inner: Pin<Box<S>>,
+    _guard: Option<CancelGuard>,
+}
+
+impl<S: Stream> Stream for GuardedStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.inner.as_mut().poll_next(cx)
+    }
+}
+
+impl<S: Stream> GuardedStream<S> {
+    pub fn new(inner: S, guard: Option<CancelGuard>) -> Self {
+        Self {
+            inner: Box::pin(inner),
+            _guard: guard,
+        }
+    }
+}
+
+pub fn guarded_receiver(
+    rx: mpsc::Receiver<Result<axum::response::sse::Event, std::convert::Infallible>>,
+    guard: Option<CancelGuard>,
+) -> GuardedStream<ReceiverStream<Result<axum::response::sse::Event, std::convert::Infallible>>> {
+    GuardedStream::new(ReceiverStream::new(rx), guard)
+}
+
+/// Existing GGUF engine generation loop, emitting `GenEvent` items.
+pub fn engine_generation(
+    mut engine: Box<dyn Engine>,
     req: ChatCompletionRequest,
-) -> Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> {
-    let (tx, rx) = mpsc::channel(64);
-    let mut engine = engine;
-    let req = req;
-
+    max_tokens: usize,
+) -> GenHandle {
+    let (tx, rx) = mpsc::channel::<GenEvent>(64);
     tokio::spawn(async move {
         let mut engine_state = EngineState::default();
         let mut index = 0usize;
-        let start = std::time::Instant::now();
-        let mut first_token: Option<std::time::Instant> = None;
+        let start = Instant::now();
+        let mut first_token: Option<Instant> = None;
         let mut tokens = 0usize;
-        let model_name = engine.model_name().to_string();
+        let mut finish_reason = "stop".to_string();
         loop {
-            match engine.step(&req, &mut engine_state).await {
+            let step = tokio::select! {
+                _ = tx.closed() => break,
+                r = engine.step(&req, &mut engine_state) => r,
+            };
+            match step {
                 Ok(Some(chunk)) => {
                     if !chunk.token.is_empty() {
                         if first_token.is_none() {
-                            first_token = Some(std::time::Instant::now());
+                            first_token = Some(Instant::now());
                         }
                         tokens += 1;
-                        let event = Event::default().data(chunk.token);
-                        if tx.send(Ok(event)).await.is_err() {
+                        if tx.send(GenEvent::Token(chunk.token)).await.is_err() {
                             break;
                         }
                     }
@@ -43,59 +117,130 @@ pub fn stream_completion(
                 Ok(None) => break,
                 Err(err) => {
                     tracing::warn!("engine error: {err}");
-                    break;
+                    let _ = tx.send(GenEvent::Error(err.to_string())).await;
+                    return;
                 }
             }
             index += 1;
-            if req.max_tokens.map(|m| index >= m).unwrap_or(false) {
+            if index >= max_tokens {
+                finish_reason = "length".to_string();
                 break;
             }
         }
-
-        // Live telemetry snapshot for the dashboard KPI strip.
         let elapsed = start.elapsed().as_secs_f64();
-        let ttft_ms = first_token
-            .map(|t| (t - start).as_secs_f64() * 1000.0)
-            .unwrap_or(elapsed * 1000.0);
-        let tok_per_s = if elapsed > 0.0 && tokens > 1 {
-            (tokens - 1) as f64 / elapsed
-        } else {
-            0.0
-        };
-        let (vram_used, vram_total) = match velox_engine::gpu_vram_gb() {
-            Some((used, total)) => (Some(used), Some(total)),
-            None => (None, None),
-        };
+        let ttft = first_token
+            .map(|t| (t - start).as_secs_f64())
+            .unwrap_or(elapsed);
         let eng = engine.telemetry();
-        // Single-model serving: no draft model runs, so the speculative path
-        // is not active. Speedup vs the baseline path is 1.0x and draft
-        // acceptance is 0%.
-        let spec_speedup = eng.speculative_speedup.unwrap_or(1.0);
-        let accept_rate = eng.draft_accept_rate.unwrap_or(0.0);
-        let telemetry = serde_json::json!({
-            "telemetry": true,
-            "engine": model_name,
-            "tokens": tokens,
-            "tok_per_s": (tok_per_s * 10.0).round() / 10.0,
-            "ttft_ms": (ttft_ms * 10.0).round() / 10.0,
-            "vram_gb_used": vram_used,
-            "vram_gb_total": vram_total,
-            "speculative_speedup": (spec_speedup * 100.0).round() / 100.0,
-            "speculative_accept_rate": (accept_rate * 1000.0).round() / 1000.0,
-            "accept_rate": (accept_rate * 1000.0).round() / 1000.0,
-            "k": eng.draft_k,
-            "target_passes": eng.target_passes.unwrap_or(0),
-            "kv_blocks_total": eng.kv_blocks_total,
-            "kv_blocks_free": eng.kv_blocks_free,
-            "kv_blocks_used": eng.kv_blocks_used,
-            "prefix_cache_hits": eng.prefix_cache_hits,
-            "prefix_cache_misses": eng.prefix_cache_misses,
-            "prefix_cache_hit_rate": eng.prefix_cache_hit_rate,
-        });
-        if tx.send(Ok(Event::default().data(telemetry.to_string()))).await.is_ok() {
-            let _ = tx.send(Ok(Event::default().event("stop"))).await;
+        let result = GenResult {
+            finish_reason,
+            tokens,
+            ttft_secs: ttft,
+            elapsed_secs: elapsed,
+            accept_rate: Some(eng.draft_accept_rate.unwrap_or(0.0)),
+            speedup: Some(eng.speculative_speedup.unwrap_or(1.0)),
+            kv_blocks_used: eng.kv_blocks_used,
+            kv_blocks_free: eng.kv_blocks_free,
+        };
+        let _ = tx.send(GenEvent::Done(result)).await;
+    });
+    GenHandle { rx, guard: None }
+}
+
+/// Submit one request to the scheduler and expose its tokens as `GenEvent`s.
+pub fn scheduler_generation(
+    scheduler: mpsc::Sender<SchedulerCommand>,
+    id: u64,
+    req: &ChatCompletionRequest,
+    max_tokens: usize,
+) -> GenHandle {
+    let prompt = req
+        .messages
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (reply_tx, mut reply_rx) = mpsc::channel::<SeqEvent>(64);
+    let (tx, rx) = mpsc::channel::<GenEvent>(64);
+    let guard_tx = scheduler.clone();
+
+    tokio::spawn(async move {
+        let start = Instant::now();
+        let mut first_token: Option<Instant> = None;
+        let mut tokens = 0usize;
+        let cmd = SchedulerCommand::Submit {
+            id,
+            prompt,
+            max_tokens,
+            priority: 1,
+            reply: reply_tx,
+        };
+        if scheduler.send(cmd).await.is_err() {
+            let _ = tx
+                .send(GenEvent::Error("scheduler stopped".to_string()))
+                .await;
+            return;
         }
+        loop {
+            let ev = tokio::select! {
+                _ = tx.closed() => break,
+                ev = reply_rx.recv() => ev,
+            };
+            match ev {
+                Some(SeqEvent::Token(text)) => {
+                    if first_token.is_none() {
+                        first_token = Some(Instant::now());
+                    }
+                    tokens += 1;
+                    if tx.send(GenEvent::Token(text)).await.is_err() {
+                        break;
+                    }
+                }
+                Some(SeqEvent::Error(msg)) => {
+                    let _ = tx.send(GenEvent::Error(msg)).await;
+                    break;
+                }
+                Some(SeqEvent::Done) | None => break,
+            }
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        let ttft = first_token
+            .map(|t| (t - start).as_secs_f64())
+            .unwrap_or(elapsed);
+        let finish_reason = if tokens >= max_tokens {
+            "length".to_string()
+        } else {
+            "stop".to_string()
+        };
+        let result = GenResult {
+            finish_reason,
+            tokens,
+            ttft_secs: ttft,
+            elapsed_secs: elapsed,
+            accept_rate: Some(0.0),
+            speedup: Some(1.0),
+            kv_blocks_used: None,
+            kv_blocks_free: None,
+        };
+        let _ = tx.send(GenEvent::Done(result)).await;
     });
 
-    Box::pin(ReceiverStream::new(rx))
+    GenHandle {
+        rx,
+        guard: Some(CancelGuard {
+            tx: Some(guard_tx),
+            id,
+        }),
+    }
+}
+
+/// Record one completed generation in the metrics registry.
+pub fn record_generation(metrics: &Metrics, result: &GenResult) {
+    metrics.record_generation(
+        result.tokens,
+        result.ttft_secs,
+        result.elapsed_secs,
+        result.accept_rate,
+        result.speedup,
+    );
 }

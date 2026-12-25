@@ -1,17 +1,22 @@
 // velox-server — axum HTTP + SSE streaming endpoint.
-mod handlers;
-mod rate_limit;
-mod pacing;
 mod auth;
+mod handlers;
+mod metrics;
+mod openai;
+mod pacing;
+mod rate_limit;
 mod scheduler;
+mod sse;
 
-use std::net::SocketAddr;
 use anyhow::Result;
 use clap::Parser;
-use tracing::{info};
+use std::net::SocketAddr;
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
+use tokio::sync::Semaphore;
+use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use tower_http::cors::{Any, CorsLayer};
-use std::sync::Arc;
 
 use velox_engine::{Engine, GgufEngine, GgufInner};
 
@@ -40,11 +45,11 @@ struct Args {
     #[arg(long)]
     draft_model: Option<std::path::PathBuf>,
 
-    /// Speculative lookahead K (default 4, clamp [2,4])
-    #[arg(long, default_value_t = 4)]
+    /// Draft tokens per speculative round K (default 3, max 3)
+    #[arg(long = "draft-tokens", alias = "draft-k", default_value_t = 3)]
     draft_k: usize,
 
-    /// Bearer token for API auth (off by default — no auth when absent)
+    /// Legacy single Bearer token for API auth (off by default; VELOX_API_KEYS takes tenant:key pairs)
     #[arg(long)]
     api_token: Option<String>,
 
@@ -65,8 +70,6 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
 
-    // Real GGUF engine when a model file is available; otherwise the
-    // deterministic FakeEngine keeps the vertical slice working.
     if let Some(path) = &args.model {
         if !path.exists() {
             anyhow::bail!("model not found: {}", path.display());
@@ -82,6 +85,8 @@ async fn main() -> Result<()> {
         }
     }
     let draft_model = args.draft_model.clone();
+
+    let mut loaded_tokenizer: Option<Arc<tokenizers::Tokenizer>> = None;
     let engine_factory: Option<EngineFactory> = model.filter(|_| !args.fake).map(|model_path| {
         let tokenizer_path = args.tokenizer.clone().unwrap_or_else(|| {
             let sibling = model_path
@@ -94,6 +99,15 @@ async fn main() -> Result<()> {
                 std::path::PathBuf::from("tokenizer.json")
             }
         });
+        if tokenizer_path.exists() {
+            match tokenizers::Tokenizer::from_file(&tokenizer_path) {
+                Ok(tok) => loaded_tokenizer = Some(Arc::new(tok)),
+                Err(err) => tracing::warn!(
+                    "tokenizer {} could not be loaded ({err}); using word-count token estimates",
+                    tokenizer_path.display()
+                ),
+            }
+        }
         let draft_path = draft_model.clone();
         info!(
             "engine: GGUF model {} (tokenizer {}, draft {})",
@@ -122,54 +136,85 @@ async fn main() -> Result<()> {
     // --fake). The GGUF engine path stays on the serialized single-model stream.
     let (scheduler, scheduler_metrics) = if engine_factory.is_none() {
         let (tx, rx) = tokio::sync::mpsc::channel(64);
-        let metrics = Arc::new(scheduler::SchedulerMetrics::default());
+        let sched_metrics = Arc::new(scheduler::SchedulerMetrics::default());
+        let config = scheduler::SchedulerConfig::default();
         let sched = scheduler::Scheduler::new(
-            scheduler::SchedulerConfig::default(),
+            config,
             rx,
             Box::new(scheduler::FakeSeqModel),
-            metrics.clone(),
+            sched_metrics.clone(),
         );
         tokio::spawn(sched.run());
         info!(
             "scheduler: continuous batching active (max {} sequences, {} token context, {} KV blocks)",
             scheduler::MAX_RUNNING,
             scheduler::MAX_CONTEXT,
-            scheduler::SchedulerConfig::default().total_blocks
+            config.total_blocks
         );
-        (Some(tx), Some(metrics))
+        (Some(tx), Some(sched_metrics))
     } else {
         (None, None)
     };
 
-    let limiter = Arc::new(rate_limit::RateLimiter::new());
+    let metrics = Arc::new(metrics::Metrics::default());
+
+    let auth_config = auth::AuthConfig::from_env(args.api_token.clone());
+    if auth_config.requires_auth() {
+        info!(
+            "auth: Bearer keys active ({} tenants from VELOX_API_KEYS / --api-token)",
+            auth_config.tenant_count()
+        );
+    } else {
+        info!("auth: off (set VELOX_API_KEYS=tenant:key,... or --api-token to require a Bearer key)");
+    }
+    let auth_state = Arc::new(auth::AuthState {
+        config: auth_config,
+        metrics: metrics.clone(),
+    });
+
+    let limiter = rate_limit::RateLimiter::from_env().await;
+    let rate_state = Arc::new(rate_limit::RateLimitState {
+        limiter,
+        metrics: metrics.clone(),
+    });
 
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
         .allow_headers(Any);
 
-    // CORS must be added after the routes so it wraps them, and last so it is
-    // the outermost layer (headers are present on error responses too).
+    let state = Arc::new(ServerState {
+        engine_factory,
+        scheduler,
+        scheduler_metrics,
+        metrics: metrics.clone(),
+        tokenizer: loaded_tokenizer,
+        engine_slots: Arc::new(Semaphore::new(scheduler::MAX_RUNNING)),
+        next_seq: AtomicU64::new(1),
+    });
+
+    // Layer order from outside in: cors -> auth -> metrics -> rate limit -> route.
     let app = axum::Router::new()
-        .route("/v1/chat/completions", axum::routing::post(handlers::chat_completions))
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post(handlers::chat_completions),
+        )
         .route("/health", axum::routing::get(handlers::health))
         .route("/metrics", axum::routing::get(handlers::metrics))
         .layer(axum::middleware::from_fn_with_state(
-            args.api_token.clone(),
-            auth::require_auth,
-        ))
-        .layer(axum::middleware::from_fn_with_state(
-            limiter.clone(),
+            rate_state,
             rate_limit::token_bucket_middleware,
         ))
+        .layer(axum::middleware::from_fn_with_state(
+            metrics.clone(),
+            metrics::metrics_middleware,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            auth_state,
+            auth::require_auth,
+        ))
         .layer(cors)
-        .with_state(Arc::new(ServerState {
-            engine_factory,
-            scheduler,
-            scheduler_metrics,
-            _api_token: args.api_token,
-            _limiter: limiter,
-        }));
+        .with_state(state);
 
     info!("velox-server listening on http://{}", args.addr);
     let listener = tokio::net::TcpListener::bind(args.addr).await?;
@@ -177,10 +222,12 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-struct ServerState {
-    engine_factory: Option<EngineFactory>,
-    scheduler: Option<tokio::sync::mpsc::Sender<scheduler::SchedulerCommand>>,
-    scheduler_metrics: Option<Arc<scheduler::SchedulerMetrics>>,
-    _api_token: Option<String>,
-    _limiter: Arc<rate_limit::RateLimiter>,
+pub struct ServerState {
+    pub engine_factory: Option<EngineFactory>,
+    pub scheduler: Option<tokio::sync::mpsc::Sender<scheduler::SchedulerCommand>>,
+    pub scheduler_metrics: Option<Arc<scheduler::SchedulerMetrics>>,
+    pub metrics: Arc<metrics::Metrics>,
+    pub tokenizer: Option<Arc<tokenizers::Tokenizer>>,
+    pub engine_slots: Arc<Semaphore>,
+    pub next_seq: AtomicU64,
 }

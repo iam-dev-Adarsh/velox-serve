@@ -195,3 +195,11 @@ cargo run -p velox-bench -- --url http://127.0.0.1:8080/v1/chat/completions --pr
 - UI: `cd ui && npm run build`
 - Rust: `cargo check`
 - Rust GPU: `cargo check --features cuda -p velox-server`
+
+## Roadmap
+
+See [ROADMAP.md](ROADMAP.md) for future items with done-when lines and a list of good first issues.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for build, test, commit, and PR guidance. Issues are welcome first for big changes. The project is licensed under Apache License 2.0; see [LICENSE](LICENSE).

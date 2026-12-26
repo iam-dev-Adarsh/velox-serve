@@ -40,6 +40,7 @@ FROM ubuntu:22.04 AS runtime
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
+        curl \
         libssl3 \
     && rm -rf /var/lib/apt/lists/*
 
@@ -57,4 +58,6 @@ ENV RUST_LOG=info
 ENV NEXT_PUBLIC_API_URL=
 
 EXPOSE 8080
+HEALTHCHECK --interval=10s --timeout=5s --start-period=5s --retries=3 \
+    CMD curl -f http://127.0.0.1:8080/health || exit 1
 ENTRYPOINT ["/app/velox-server"]

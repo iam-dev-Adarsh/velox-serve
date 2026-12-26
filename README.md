@@ -136,7 +136,18 @@ Prometheus text format (`text/plain; version=0.0.4`):
 curl http://127.0.0.1:8080/metrics
 ```
 
-Exposed metrics: `requests_total{tenant,status}`, `tokens_generated_total`, `time_to_first_token_seconds` (histogram buckets, sum, count), `generation_tokens_per_second`, `kv_blocks_in_use`, `kv_blocks_free`, `draft_accept_rate`, `speculative_speedup`, `rate_limited_total`, `active_sequences`.
+| Metric | Type | Labels | Description |
+|---|---|---|---|
+| `requests_total` | counter | `tenant`, `status` | Total chat completion requests. |
+| `tokens_generated_total` | counter | none | Total generated tokens. |
+| `time_to_first_token_seconds` | histogram | none | Time to first token in seconds. |
+| `generation_tokens_per_second` | gauge | none | Generation speed in tokens per second. |
+| `kv_blocks_in_use` | gauge | none | KV cache blocks currently in use. |
+| `kv_blocks_free` | gauge | none | KV cache blocks currently free. |
+| `draft_accept_rate` | gauge | none | Fraction of draft tokens accepted. |
+| `speculative_speedup` | gauge | none | Speculative decoding speedup. |
+| `rate_limited_total` | counter | none | Requests rejected by rate limits. |
+| `active_sequences` | gauge | none | Sequences currently running. |
 
 ## Auth
 

@@ -86,11 +86,21 @@ pub struct AuthState {
     pub metrics: Arc<Metrics>,
 }
 
+/// Paths that answer without a Bearer key. `/health` is a liveness probe that
+/// returns only status, engine and version; a container healthcheck cannot
+/// carry a tenant key.
+fn is_public_path(path: &str) -> bool {
+    path == "/health"
+}
+
 pub async fn require_auth(
     State(state): State<Arc<AuthState>>,
     mut req: Request<Body>,
     next: Next,
 ) -> Response {
+    if is_public_path(req.uri().path()) {
+        return next.run(req).await;
+    }
     let supplied = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -110,6 +120,47 @@ pub async fn require_auth(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use axum::http::StatusCode;
+    use axum::routing::get;
+    use tower::ServiceExt;
+
+    fn app_with_keys() -> axum::Router {
+        let state = Arc::new(AuthState {
+            config: AuthConfig::parse("acme:key-a", None),
+            metrics: Arc::new(Metrics::default()),
+        });
+        axum::Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .route("/metrics", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(state, require_auth))
+    }
+
+    async fn status_of(path: &str, authorization: Option<&str>) -> StatusCode {
+        let mut req = Request::builder().uri(path);
+        if let Some(value) = authorization {
+            req = req.header(header::AUTHORIZATION, value);
+        }
+        app_with_keys()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn health_answers_without_a_key() {
+        assert_eq!(status_of("/health", None).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn metrics_still_requires_a_key() {
+        assert_eq!(status_of("/metrics", None).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            status_of("/metrics", Some("Bearer key-a")).await,
+            StatusCode::OK
+        );
+    }
 
     #[test]
     fn parses_tenant_key_pairs_and_legacy_token() {

@@ -70,3 +70,9 @@ Keep one logical change per commit.
 ## Issues first for big changes
 
 Open an issue before you start on a big change, a new endpoint, a new dependency, or a design change. Small fixes and tests can go straight to a PR. If you want a starting point, look at the good first issues in [ROADMAP.md](ROADMAP.md).
+
+## Code of conduct and security
+
+By taking part, you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+Do not report security problems in public issues. Use the private channels in
+[SECURITY.md](SECURITY.md).

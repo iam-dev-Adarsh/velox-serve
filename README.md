@@ -148,6 +148,11 @@ curl http://127.0.0.1:8080/metrics
 | `speculative_speedup` | gauge | none | Speculative decoding speedup. |
 | `rate_limited_total` | counter | none | Requests rejected by rate limits. |
 | `active_sequences` | gauge | none | Sequences currently running. |
+| `queue_wait_seconds` | histogram | none | Time a request waits in the queue before it starts running, in seconds. |
+
+The `time_to_first_token_seconds` and `queue_wait_seconds` histograms are exported with the usual `_bucket`, `_sum` and `_count` series, so use `histogram_quantile` over the `_bucket` series for percentiles.
+
+`/metrics` needs no auth, like `/health`, so do not expose it on a public interface. Keep it on a private network or behind your own access controls.
 
 ## Auth
 

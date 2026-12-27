@@ -60,4 +60,4 @@ ENV NEXT_PUBLIC_API_URL=
 EXPOSE 8080
 HEALTHCHECK --interval=10s --timeout=5s --start-period=5s --retries=3 \
     CMD curl -f http://127.0.0.1:8080/health || exit 1
-ENTRYPOINT ["/app/velox-server"]
+ENTRYPOINT ["/app/velox-server", "--addr", "0.0.0.0:8080"]

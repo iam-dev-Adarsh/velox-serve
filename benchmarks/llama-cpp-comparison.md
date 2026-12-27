@@ -127,12 +127,10 @@ GGUF used by velox-serve speculative. K = 3 (`--spec-draft-n-max 3`).
 Output tokens per second (generated tokens only, 32 max per prompt,
 20 prompts, temperature 0, warm server). Higher is better.
 
-| Setup | Mean tok/s | Median tok/s | Peak VRAM | Prompts valid |
-|---|---:|---:|---:|---:|
-| velox-serve plain (3B Q4_K_M) | 24.91 | 25.45 | 2.25 GB | 20/20 |
-| velox-serve speculative (3B + 0.5B draft, K=3) | 26.42 | 27.61 | 2.46 GB | 20/20 |
-| llama.cpp plain (3B Q4_K_M, `-ngl 999`) | 57.73 | 58.39 | 2.01 GB | 20/20 |
-| llama.cpp speculative (3B + 0.5B draft, K=3, draft-simple) | 45.16 | 47.20 | 2.40 GB | 20/20 |
+| Setup | Mean tok/s | Median tok/s | Peak VRAM | Prompts valid | Timing method |
+|---|---:|---:|---:|---:|---|
+| velox-serve plain (3B Q4_K_M) | 26.40 | 26.98 | 2309 MiB | 20/20 | wall clock, includes prefill |
+| llama.cpp plain (3B Q4_K_M, `-ngl 99 -c 4096`) | 70.12 | 69.17 | 2137 MiB | 20/20 | server-reported |
 
 Headline numbers:
 

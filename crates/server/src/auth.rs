@@ -86,11 +86,11 @@ pub struct AuthState {
     pub metrics: Arc<Metrics>,
 }
 
-/// Paths that answer without a Bearer key. `/health` is a liveness probe that
-/// returns only status, engine and version; a container healthcheck cannot
-/// carry a tenant key.
+/// Paths that answer without a Bearer key. `/` is a small public info page for
+/// visitors, and `/health` is a liveness probe that returns only status, engine
+/// and version; neither can require a tenant key.
 fn is_public_path(path: &str) -> bool {
-    path == "/health"
+    matches!(path, "/" | "/health")
 }
 
 pub async fn require_auth(
@@ -131,6 +131,7 @@ mod tests {
             metrics: Arc::new(Metrics::default()),
         });
         axum::Router::new()
+            .route("/", get(|| async { "info" }))
             .route("/health", get(|| async { "ok" }))
             .route("/metrics", get(|| async { "ok" }))
             .layer(axum::middleware::from_fn_with_state(state, require_auth))
@@ -151,6 +152,11 @@ mod tests {
     #[tokio::test]
     async fn health_answers_without_a_key() {
         assert_eq!(status_of("/health", None).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn root_answers_without_a_key() {
+        assert_eq!(status_of("/", None).await, StatusCode::OK);
     }
 
     #[tokio::test]

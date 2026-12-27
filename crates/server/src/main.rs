@@ -205,6 +205,7 @@ async fn main() -> Result<()> {
             "/v1/chat/completions",
             axum::routing::post(handlers::chat_completions),
         )
+        .route("/", axum::routing::get(handlers::root))
         .route("/health", axum::routing::get(handlers::health))
         .route("/metrics", axum::routing::get(handlers::metrics))
         .layer(axum::middleware::from_fn_with_state(

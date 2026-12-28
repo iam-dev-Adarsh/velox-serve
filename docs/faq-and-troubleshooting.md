@@ -10,7 +10,7 @@ The server listens on `127.0.0.1:8080` by default. This first check needs no API
 curl http://127.0.0.1:8080/health
 ```
 
-A healthy server replies with a small JSON body saying the status is ok and whether the model has finished loading.
+A healthy server replies with a small JSON body with the status `ok`, the engine and the version.
 
 Then try a chat completion:
 

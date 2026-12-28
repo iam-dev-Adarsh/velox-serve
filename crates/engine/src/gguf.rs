@@ -109,6 +109,10 @@ struct SessionKv {
     draft_kv_len: usize,
     draft_last_logits: Option<Vec<f32>>,
     spec: Option<SpecRuntime>,
+    /// CUDA graph for this sequence's plain decode step, one per KV bucket.
+    target_graph: Option<DraftGraph>,
+    /// Set when a capture or replay failed; this sequence decodes eagerly.
+    target_graph_disabled: bool,
 }
 
 /// Speculative decode state for one running sequence.
@@ -1100,6 +1104,8 @@ fn session_open_job(
             draft_kv_len,
             draft_last_logits,
             spec,
+            target_graph: None,
+            target_graph_disabled: false,
         },
     );
     Ok(())
@@ -1126,6 +1132,8 @@ fn session_step_job(state: &mut WorkerState, id: u64) -> anyhow::Result<StepInfo
         draft_kv_len,
         draft_last_logits,
         spec,
+        target_graph,
+        target_graph_disabled,
     } = sess;
 
     if spec.is_none() {
@@ -1134,10 +1142,15 @@ fn session_step_job(state: &mut WorkerState, id: u64) -> anyhow::Result<StepInfo
             .ok_or_else(|| anyhow::anyhow!("target KV not primed"))?;
         let tok = argmax_f32(logits);
         let pos = *target_kv_len;
-        let pool_guard = enter_pool(verify_pool, &device).ok().flatten();
-        let res = decode_weights(target, &device, "target", tok, pos);
-        leave_pool(pool_guard);
-        let next = res?;
+        let next = plain_step(
+            target,
+            &device,
+            verify_pool,
+            target_graph,
+            target_graph_disabled,
+            tok,
+            pos,
+        )?;
         *target_kv_len = pos + 1;
         *target_last_logits = Some(next);
         return Ok(StepInfo {
@@ -1477,6 +1490,119 @@ fn decode_weights(
     Ok(logits)
 }
 
+/// Plain greedy decode step for one target token. Uses the sequence graph when
+/// it is available and falls back to the eager path on any graph error.
+fn plain_step(
+    target: &mut ModelWeights,
+    device: &Device,
+    verify_pool: &mut Option<GraphPool>,
+    graph: &mut Option<DraftGraph>,
+    graph_disabled: &mut bool,
+    tok: u32,
+    pos: usize,
+) -> anyhow::Result<Vec<f32>> {
+    #[cfg(feature = "cuda")]
+    {
+        if !*graph_disabled
+            && std::env::var_os("VELOX_DISABLE_TARGET_GRAPH").is_none()
+            && plain_graph_bucket_for(pos + 1).is_some()
+        {
+            match plain_step_graph(target, device, graph, tok, pos) {
+                Ok(logits) => return Ok(logits),
+                Err(err) => {
+                    tracing::warn!(
+                        "target graph step failed ({err}); falling back to eager target"
+                    );
+                    *graph_disabled = true;
+                    *graph = None;
+                }
+            }
+        }
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (graph, graph_disabled);
+    }
+    let pool_guard = enter_pool(verify_pool, device).ok().flatten();
+    let res = decode_weights(target, device, "target", tok, pos);
+    leave_pool(pool_guard);
+    res
+}
+
+/// Replay the sequence's target graph at `pos`, capturing it first when it is
+/// missing or too small. The graph KV buffers become the sequence KV, so the
+/// eager prefix is copied in only once per capture.
+#[cfg(feature = "cuda")]
+fn plain_step_graph(
+    target: &mut ModelWeights,
+    device: &Device,
+    graph: &mut Option<DraftGraph>,
+    tok: u32,
+    pos: usize,
+) -> anyhow::Result<Vec<f32>> {
+    let need = pos + 1;
+    let recapture = match graph.as_ref() {
+        Some(g) => need > g.bucket,
+        None => true,
+    };
+    if recapture {
+        let prefix: Vec<(Tensor, Tensor)> = if pos == 0 {
+            Vec::new()
+        } else {
+            let rows: Vec<(Tensor, Tensor)> = match graph.as_ref() {
+                Some(g) => g.kv.clone(),
+                None => target
+                    .kv_cache_layers()
+                    .ok_or_else(|| anyhow::anyhow!("target KV cache is empty"))?
+                    .to_vec(),
+            };
+            let mut out = Vec::with_capacity(rows.len());
+            for (k, v) in rows.iter() {
+                out.push((
+                    k.narrow(2, 0, pos)?.contiguous()?,
+                    v.narrow(2, 0, pos)?.contiguous()?,
+                ));
+            }
+            out
+        };
+        let bucket = plain_bucket_for(need);
+        let fresh = capture_decode_graph(target, device, bucket)?;
+        if pos > 0 {
+            write_graph_prefix(&fresh, &prefix, pos, device)?;
+        }
+        set_pos_slot(&fresh.pos, pos, device)?;
+        *graph = Some(fresh);
+    }
+    let g = graph
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("target graph not captured"))?;
+    replay_graph(target, g, device, tok)
+}
+
+/// Smallest power-of-two KV bucket (at least 32) that holds `need` positions.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn plain_bucket_for(need: usize) -> usize {
+    let mut bucket = 32usize;
+    while bucket < need {
+        bucket *= 2;
+    }
+    bucket
+}
+
+/// Largest KV bucket the target graph may use. Decode steps that need more
+/// positions take the eager path, because wider buckets change logits.
+const PLAIN_GRAPH_MAX_BUCKET: usize = 32;
+
+/// Graph bucket for a decode step that needs `need` positions, or `None` when
+/// the step must take the eager path.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn plain_graph_bucket_for(need: usize) -> Option<usize> {
+    if need > PLAIN_GRAPH_MAX_BUCKET {
+        return None;
+    }
+    Some(plain_bucket_for(need))
+}
+
 /// Smallest power-of-two KV bucket (at least 32) that holds `need` positions.
 #[cfg(feature = "cuda")]
 fn draft_bucket_for(need: usize) -> usize {
@@ -1495,38 +1621,37 @@ fn set_pos_slot(pos: &Tensor, value: usize, device: &Device) -> anyhow::Result<(
     Ok(())
 }
 
-/// Capture one draft decode graph for `bucket` with empty fixed KV buffers.
-/// The first replay of a round writes the sequence prefix into those buffers.
+/// Capture one decode graph for `bucket` with empty fixed KV buffers.
+/// The first replay writes the sequence prefix into those buffers, so the
+/// caller must copy its rows in before the first launch.
 #[cfg(feature = "cuda")]
-fn capture_draft_graph(
-    slot: &mut SlotState,
+fn capture_decode_graph(
+    model: &mut ModelWeights,
     device: &Device,
     bucket: usize,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<DraftGraph> {
     use candle_core::cuda_backend::cudarc::driver as cudarc_driver;
     use candle_core::cuda_backend::cudarc::driver::sys::{
         CUgraphInstantiate_flags, CUstreamCaptureMode,
     };
     let started = Instant::now();
-    slot.draft_graph = None;
-    slot.model.init_graph_kv(bucket, device)?;
-    let graph_kv = slot
-        .model
+    model.init_graph_kv(bucket, device)?;
+    let graph_kv = model
         .kv_cache_layers()
         .ok_or_else(|| anyhow::anyhow!("graph KV buffers missing"))?
         .to_vec();
-    let hidden = slot.model.hidden_size();
+    let hidden = model.hidden_size();
     let emb = Tensor::zeros((1, 1, hidden), DType::F32, device)?;
     let pos = Tensor::new(&[0u32], device)?;
-    let (logits_buf, zero_idx) = slot.model.alloc_graph_io(device)?;
+    let (logits_buf, zero_idx) = model.alloc_graph_io(device)?;
     let cuda_dev = device.as_cuda_device()?;
     let stream = cuda_dev.cuda_stream();
     let htod_guard = cuda_dev.enable_cuda_graph_htod_cache();
     // Warm the allocator and kernels outside capture.
     for _ in 0..2 {
         set_pos_slot(&pos, 0, device)?;
-        slot.model.set_embedding_slot(0, &emb)?;
-        let _ = slot.model.graph_forward(&emb, &pos, bucket)?;
+        model.set_embedding_slot(0, &emb)?;
+        let _ = model.graph_forward(&emb, &pos, bucket)?;
         device.synchronize()?;
     }
     set_pos_slot(&pos, 0, device)?;
@@ -1536,7 +1661,7 @@ fn capture_draft_graph(
         stream
             .begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
             .map_err(|e| anyhow::anyhow!("begin capture: {e}"))?;
-        let captured = slot.model.graph_forward_into(
+        let captured = model.graph_forward_into(
             &emb,
             &pos,
             bucket,
@@ -1552,7 +1677,15 @@ fn capture_draft_graph(
     })();
     drop(htod_guard);
     let graph = captured_result?;
-    slot.draft_graph = Some(DraftGraph {
+    let vram = match gpu_vram_gb() {
+        Some((used, total)) => format!(" vram={used:.2}/{total:.2} GB"),
+        None => String::new(),
+    };
+    tracing::info!(
+        "decode graph capture bucket={bucket} ms={:.1}{vram}",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(DraftGraph {
         bucket,
         graph,
         logits: logits_buf,
@@ -1560,16 +1693,20 @@ fn capture_draft_graph(
         emb,
         pos,
         kv: graph_kv,
-    });
+    })
+}
+
+/// Capture the draft decode graph for the shared draft scratch.
+#[cfg(feature = "cuda")]
+fn capture_draft_graph(
+    slot: &mut SlotState,
+    device: &Device,
+    bucket: usize,
+) -> anyhow::Result<()> {
+    slot.draft_graph = None;
+    let graph = capture_decode_graph(&mut slot.model, device, bucket)?;
+    slot.draft_graph = Some(graph);
     slot.kv_len = 0;
-    let vram = match gpu_vram_gb() {
-        Some((used, total)) => format!(" vram={used:.2}/{total:.2} GB"),
-        None => String::new(),
-    };
-    tracing::info!(
-        "draft graph capture bucket={bucket} ms={:.1}{vram}",
-        started.elapsed().as_secs_f64() * 1000.0
-    );
     Ok(())
 }
 
@@ -1690,17 +1827,14 @@ fn leave_pool(guard: Option<(candle_core::cuda_backend::cudarc::driver::sys::CUd
 fn leave_pool(_guard: Option<()>) {}
 
 #[cfg(feature = "cuda")]
-fn replay_draft_graph(
-    slot: &mut SlotState,
+fn replay_graph(
+    model: &ModelWeights,
+    g: &DraftGraph,
     device: &Device,
     token: u32,
 ) -> anyhow::Result<Vec<f32>> {
     let started = Instant::now();
-    let g = slot
-        .draft_graph
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("draft graph not captured"))?;
-    slot.model.set_embedding_slot(token, &g.emb)?;
+    model.set_embedding_slot(token, &g.emb)?;
     g.graph
         .launch()
         .map_err(|e| anyhow::anyhow!("graph launch: {e}"))?;
@@ -1719,12 +1853,26 @@ fn replay_draft_graph(
     }
     if std::env::var_os("VELOX_SPEC_PROFILE").is_some() {
         tracing::info!(
-            "draft_graph_step_us={} bucket={}",
+            "graph_step_us={} bucket={}",
             started.elapsed().as_micros(),
             g.bucket
         );
     }
     Ok(logits)
+}
+
+/// Replay the draft scratch graph for one token.
+#[cfg(feature = "cuda")]
+fn replay_draft_graph(
+    slot: &mut SlotState,
+    device: &Device,
+    token: u32,
+) -> anyhow::Result<Vec<f32>> {
+    let g = slot
+        .draft_graph
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("draft graph not captured"))?;
+    replay_graph(&slot.model, g, device, token)
 }
 
 /// Copy the eager prefix rows into the graph's fixed KV buffers in place. Rows
@@ -1839,4 +1987,126 @@ pub fn gpu_vram_gb() -> Option<(f32, f32)> {
     let used: f32 = parts.next()?.trim().parse().ok()?;
     let total: f32 = parts.next()?.trim().parse().ok()?;
     Some((used / 1024.0, total / 1024.0))
+}
+
+#[cfg(test)]
+mod plain_graph_tests {
+    use super::{plain_bucket_for, plain_graph_bucket_for};
+
+    #[test]
+    fn plain_graph_bucket_capped_at_32() {
+        for need in [1, 16, 31, 32] {
+            assert_eq!(plain_graph_bucket_for(need), Some(32), "need {need}");
+        }
+        for need in [33, 64, 100, 2048] {
+            assert_eq!(plain_graph_bucket_for(need), None, "need {need}");
+        }
+    }
+
+    #[test]
+    fn plain_graph_bucket_covers_need() {
+        let cases: [(usize, usize); 7] = [
+            (1, 32),
+            (31, 32),
+            (32, 32),
+            (33, 64),
+            (64, 64),
+            (100, 128),
+            (2048, 2048),
+        ];
+        for (need, want) in cases {
+            assert_eq!(plain_bucket_for(need), want, "need {need}");
+        }
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod plain_graph_cuda_tests {
+    use super::*;
+
+    /// Greedy ids from the graph path must match the eager path. Set
+    /// VELOX_TEST_MODEL to a Qwen2 GGUF path to run it on a GPU machine.
+    #[test]
+    fn plain_graph_matches_eager_ids() {
+        let Ok(path) = std::env::var("VELOX_TEST_MODEL") else {
+            println!("VELOX_TEST_MODEL is not set; skipping plain graph parity");
+            return;
+        };
+        let device = match Device::new_cuda(0) {
+            Ok(d) => d,
+            Err(err) => {
+                println!("no CUDA device ({err}); skipping plain graph parity");
+                return;
+            }
+        };
+        let mut model = load_weights(&device, &PathBuf::from(path), "parity").expect("load model");
+        let prompt: [u32; 4] = [1, 9906, 11, 323];
+        let input = Tensor::new(prompt.as_slice(), &device)
+            .expect("input")
+            .unsqueeze(0)
+            .expect("unsqueeze");
+        let mut logits = model
+            .forward(&input, 0)
+            .expect("prefill")
+            .squeeze(0)
+            .expect("squeeze")
+            .to_dtype(DType::F32)
+            .expect("f32")
+            .to_vec1::<f32>()
+            .expect("vec");
+        let mut eager_ids = Vec::new();
+        let mut pos = prompt.len();
+        for _ in 0..8 {
+            let tok = argmax_f32(&logits);
+            eager_ids.push(tok);
+            let step = Tensor::new(&[tok], &device)
+                .expect("token")
+                .unsqueeze(0)
+                .expect("unsqueeze");
+            logits = model
+                .forward(&step, pos)
+                .expect("eager step")
+                .squeeze(0)
+                .expect("squeeze")
+                .to_dtype(DType::F32)
+                .expect("f32")
+                .to_vec1::<f32>()
+                .expect("vec");
+            pos += 1;
+        }
+        let prefix: Vec<(Tensor, Tensor)> = model
+            .kv_cache_layers()
+            .expect("prefill KV")
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.narrow(2, 0, prompt.len())
+                        .expect("narrow")
+                        .contiguous()
+                        .expect("contiguous"),
+                    v.narrow(2, 0, prompt.len())
+                        .expect("narrow")
+                        .contiguous()
+                        .expect("contiguous"),
+                )
+            })
+            .collect();
+        let bucket = plain_bucket_for(prompt.len() + 9);
+        let graph = capture_decode_graph(&mut model, &device, bucket).expect("capture");
+        write_graph_prefix(&graph, &prefix, prompt.len(), &device).expect("prefix");
+        set_pos_slot(&graph.pos, prompt.len(), &device).expect("pos");
+        let mut tok = eager_ids[0];
+        let mut graph_ids = Vec::new();
+        for _ in 0..8 {
+            let out = replay_graph(&model, &graph, &device, tok).expect("replay");
+            let next = argmax_f32(&out);
+            graph_ids.push(next);
+            tok = next;
+        }
+        assert_eq!(
+            &graph_ids[..7],
+            &eager_ids[1..8],
+            "graph ids {graph_ids:?} eager ids {eager_ids:?}"
+        );
+    }
 }

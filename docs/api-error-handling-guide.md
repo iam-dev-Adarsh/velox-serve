@@ -12,7 +12,7 @@ VeloxServe returns JSON errors for common request problems. Client code should b
 
 ## Practical rules
 
-- Send `Authorization: Bearer <api_key>` on protected routes such as `/predict`.
+- Send `Authorization: Bearer <api_key>` on `POST /v1/chat/completions` and `GET /metrics`. `/` and `/health` are public.
 - Treat a 400 response as a caller bug. Log the validation detail during development, but show a short message to end users.
 - Treat a 401 response as a configuration problem. Do not keep retrying with the same key.
 - For a 429 response, use a delay with jitter and a small retry limit so clients do not add load while the limiter is active.

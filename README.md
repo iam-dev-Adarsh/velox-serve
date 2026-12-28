@@ -2,6 +2,12 @@
 
 Rust inference server with a CUDA-graph speculative draft decoder, an OpenAI-compatible API, per-tenant auth and rate limits, and a Next.js dashboard.
 
+## Where this is going
+
+velox-serve aims to be the easiest way to serve an LLM on a small consumer GPU (4 to 12 GB), in Rust, with an OpenAI-compatible API. Today it supports one model family (Qwen2), one GPU, and no tensor parallel.
+
+See [ROADMAP.md](ROADMAP.md) for the next milestones and good first issues.
+
 ## Layout
 
 - `crates/server/` — axum server: OpenAI-compatible chat completions (SSE and non-stream), per-tenant Bearer auth, Redis or in-process token buckets, Prometheus metrics, and the continuous batching scheduler (drives both the real GGUF engine and FakeEngine).
@@ -55,7 +61,7 @@ cargo run --release -p velox-engine --features cuda --example graph_draft -- mod
 
 ## Run the server
 
-From the repo root.
+From the repo root. The server binds `127.0.0.1:8080` by default; pass `--addr` to change it. `GET /` and `GET /health` answer without a key, and all API routes keep their auth.
 
 FakeEngine (no model file needed, uses the continuous batching scheduler):
 
@@ -96,6 +102,16 @@ curl -L -o models/qwen2.5-0.5b-instruct-q4_k_m.gguf https://huggingface.co/Qwen/
 
 ## Endpoints
 
+### GET /
+
+Public service info. No API key is needed:
+
+```
+curl http://127.0.0.1:8080/
+```
+
+Returns JSON with `name`, `version`, `repo` and `health`.
+
 ### POST /v1/chat/completions
 
 OpenAI-compatible. Accepts `model`, `messages` (roles `system`, `user`, `assistant`), `max_tokens` (default 64), `temperature`, `top_p`, `stream` (default false). The response echoes the requested `model`.
@@ -123,6 +139,9 @@ Errors use an OpenAI-style body: `{"error":{"message":"...","type":"...","param"
 - 429: rate limit exceeded, with a `Retry-After` header in seconds.
 
 ### GET /health
+
+Public liveness probe. No API key is needed, so a container healthcheck works
+when `VELOX_API_KEYS` is set:
 
 ```
 curl http://127.0.0.1:8080/health
@@ -198,7 +217,7 @@ cargo run -p velox-bench -- --url http://127.0.0.1:8080/v1/chat/completions --pr
 
 ## Roadmap
 
-See [ROADMAP.md](ROADMAP.md) for future items with done-when lines and a list of good first issues.
+See [ROADMAP.md](ROADMAP.md) for the next milestones. Want to help? Pick a [good first issue](https://github.com/iam-dev-Adarsh/velox-serve/labels/good%20first%20issue).
 
 ## Contributing
 

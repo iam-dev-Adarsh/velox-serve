@@ -170,6 +170,16 @@ pub async fn health() -> Json<serde_json::Value> {
     }))
 }
 
+/// Public service info for a visitor with no API key.
+pub async fn root() -> Json<serde_json::Value> {
+    Json(json!({
+        "name": "velox-serve",
+        "version": env!("CARGO_PKG_VERSION"),
+        "repo": "https://github.com/iam-dev-Adarsh/velox-serve",
+        "health": "/health",
+    }))
+}
+
 /// GET /metrics in Prometheus text exposition format. Blocks and active
 /// sequences come from the scheduler, so they reflect real traffic.
 pub async fn metrics(State(state): State<Arc<super::ServerState>>) -> Response {
@@ -381,6 +391,23 @@ mod tests {
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         let (status, _, _) = post_json(secured, &body, Some("secret-key")).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn root_returns_public_service_info() {
+        let app = Router::new().route("/", axum::routing::get(root));
+        let req = Request::builder()
+            .uri("/")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["name"], "velox-serve");
+        assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(v["repo"], "https://github.com/iam-dev-Adarsh/velox-serve");
+        assert_eq!(v["health"], "/health");
     }
 
     #[tokio::test]

@@ -1,0 +1,33 @@
+# benchmarks/prompts.txt
+# Shared 20-prompt benchmark dataset for the velox-serve vs llama.cpp comparison
+# (issue #17). Both engines use this exact file, one prompt at a time, at
+# temperature 0 and max_tokens 32, with a warm server.
+#
+# The set is a fixed mix of short code, math, and factual prompts, plus one
+# longer prompt of roughly 300 tokens (prompt 20). Prompt text is plain English;
+# no prompt starts with "#" so a parser can skip comment lines safely.
+#
+# Prompt 20 (the long one) is about 280-320 tokens depending on the tokenizer;
+# both engines use the same Qwen2.5 tokenizer, so the count is the same on both
+# sides. The exact count is reported in the results file.
+
+Write a Python function to reverse a string.
+What is 15 percent of 200?
+What is the capital of France?
+Who wrote Romeo and Juliet?
+What does the git status command do?
+What is the square root of 144?
+What is the largest planet in our solar system?
+Name two primary colors.
+Explain what a for loop does in Python.
+If a train travels 60 miles in one hour, how far does it travel in three hours?
+What is the opposite of hot?
+Translate hello to French.
+What is a variable in programming?
+What is 7 times 8?
+How many legs does a cat have?
+What color is the sky on a clear day?
+Give a one-sentence definition of machine learning.
+What is the difference between a list and a tuple in Python?
+What is 12 squared?
+Describe how a modern CPU executes a simple program, starting with the fetch-decode-execute cycle. The program counter holds the memory address of the next instruction to run. In the fetch stage, the CPU reads that instruction from main memory into an instruction register. In the decode stage, the instruction is broken into its parts, an opcode that says what operation to perform and operands that say which registers or memory locations to use, and control signals are generated to set up the execution units. In the execute stage, the actual operation happens: an arithmetic unit adds two numbers, a logic unit compares values, or data moves between registers and memory. Write back stores the result. Explain how pipelining overlaps these stages so that while one instruction is being executed, the next is being decoded, and a third is being fetched. This keeps all parts of the CPU busy and raises the number of instructions completed per clock cycle. Describe data hazards, where one instruction needs the result of an earlier instruction that has not yet finished writing back. Show how the pipeline can stall, inserting bubble cycles, or use forwarding to pass the result directly from an earlier stage to a later one without waiting for write back. Finish with branch prediction. Conditional jumps like if statements split the program into two paths, and the CPU must guess which path will be taken to keep fetching instructions. A branch predictor learns from past behavior and guesses the likely path. When the guess is correct, the pipeline stays full. When it is wrong, the CPU must flush the wrong instructions and start fetching from the correct path, which wastes the work already done. Keep the explanation at a high level suitable for a first-year computer science student.

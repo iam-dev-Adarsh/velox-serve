@@ -151,7 +151,7 @@ curl http://127.0.0.1:8080/metrics
 
 The `time_to_first_token_seconds` histogram also emits `_bucket` (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5 and +Inf), `_sum` and `_count` series.
 
-When auth is enabled, `/health` and `/metrics` need a Bearer key, since the middleware wraps every route.
+When auth is enabled, `/metrics` needs a Bearer key. `/` and `/health` answer without a key, so a container health check can run without one.
 
 ## Auth
 

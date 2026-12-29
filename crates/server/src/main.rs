@@ -26,7 +26,11 @@ pub type RealEngine = (Arc<GgufInner>, usize);
 const DEFAULT_MODEL: &str = "models/qwen2.5-0.5b-instruct-q4_k_m.gguf";
 
 #[derive(Parser, Debug)]
-#[command(name = "velox-server", about = "High-throughput LLM inference runtime")]
+#[command(
+    name = "velox-server",
+    version,
+    about = "High-throughput LLM inference runtime"
+)]
 struct Args {
     /// HTTP listen address
     #[arg(long, default_value = "127.0.0.1:8080")]
@@ -235,4 +239,19 @@ pub struct ServerState {
     pub metrics: Arc<metrics::Metrics>,
     pub tokenizer: Option<Arc<tokenizers::Tokenizer>>,
     pub next_seq: AtomicU64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_flag_prints_package_version() {
+        let err = Args::try_parse_from(["velox-server", "--version"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+        assert_eq!(
+            err.to_string().trim(),
+            concat!("velox-server ", env!("CARGO_PKG_VERSION"))
+        );
+    }
 }

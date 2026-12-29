@@ -1503,10 +1503,7 @@ fn plain_step(
 ) -> anyhow::Result<Vec<f32>> {
     #[cfg(feature = "cuda")]
     {
-        if !*graph_disabled
-            && std::env::var_os("VELOX_DISABLE_TARGET_GRAPH").is_none()
-            && plain_graph_bucket_for(pos + 1).is_some()
-        {
+        if !*graph_disabled && std::env::var_os("VELOX_DISABLE_TARGET_GRAPH").is_none() {
             match plain_step_graph(target, device, graph, tok, pos) {
                 Ok(logits) => return Ok(logits),
                 Err(err) => {
@@ -1587,20 +1584,6 @@ fn plain_bucket_for(need: usize) -> usize {
         bucket *= 2;
     }
     bucket
-}
-
-/// Largest KV bucket the target graph may use. Decode steps that need more
-/// positions take the eager path, because wider buckets change logits.
-const PLAIN_GRAPH_MAX_BUCKET: usize = 32;
-
-/// Graph bucket for a decode step that needs `need` positions, or `None` when
-/// the step must take the eager path.
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-fn plain_graph_bucket_for(need: usize) -> Option<usize> {
-    if need > PLAIN_GRAPH_MAX_BUCKET {
-        return None;
-    }
-    Some(plain_bucket_for(need))
 }
 
 /// Smallest power-of-two KV bucket (at least 32) that holds `need` positions.
@@ -1991,17 +1974,7 @@ pub fn gpu_vram_gb() -> Option<(f32, f32)> {
 
 #[cfg(test)]
 mod plain_graph_tests {
-    use super::{plain_bucket_for, plain_graph_bucket_for};
-
-    #[test]
-    fn plain_graph_bucket_capped_at_32() {
-        for need in [1, 16, 31, 32] {
-            assert_eq!(plain_graph_bucket_for(need), Some(32), "need {need}");
-        }
-        for need in [33, 64, 100, 2048] {
-            assert_eq!(plain_graph_bucket_for(need), None, "need {need}");
-        }
-    }
+    use super::plain_bucket_for;
 
     #[test]
     fn plain_graph_bucket_covers_need() {
@@ -2106,6 +2079,79 @@ mod plain_graph_cuda_tests {
         assert_eq!(
             &graph_ids[..7],
             &eager_ids[1..8],
+            "graph ids {graph_ids:?} eager ids {eager_ids:?}"
+        );
+    }
+
+    /// Greedy ids from the graph path must match the eager path across the
+    /// 32 to 64 bucket recapture, and the graph must grow past bucket 32.
+    #[test]
+    fn plain_graph_matches_eager_past_bucket_32() {
+        let Ok(path) = std::env::var("VELOX_TEST_MODEL") else {
+            println!("VELOX_TEST_MODEL is not set; skipping plain graph parity");
+            return;
+        };
+        let device = match Device::new_cuda(0) {
+            Ok(d) => d,
+            Err(err) => {
+                println!("no CUDA device ({err}); skipping plain graph parity");
+                return;
+            }
+        };
+        let mut model = load_weights(&device, &PathBuf::from(path), "parity").expect("load model");
+        let prompt: Vec<u32> = vec![
+            151644, 872, 198, 3838, 374, 220, 16, 20, 3266, 315, 220, 17, 15, 15, 30, 151645, 198,
+            151644, 77091, 198,
+        ];
+        let input = Tensor::new(prompt.as_slice(), &device)
+            .expect("input")
+            .unsqueeze(0)
+            .expect("unsqueeze");
+        let mut logits = model
+            .forward(&input, 0)
+            .expect("prefill")
+            .squeeze(0)
+            .expect("squeeze")
+            .to_dtype(DType::F32)
+            .expect("f32")
+            .to_vec1::<f32>()
+            .expect("vec");
+        let steps = 32usize;
+        let mut eager_ids = Vec::new();
+        let mut pos = prompt.len();
+        for _ in 0..steps {
+            let tok = argmax_f32(&logits);
+            eager_ids.push(tok);
+            let step = Tensor::new(&[tok], &device)
+                .expect("token")
+                .unsqueeze(0)
+                .expect("unsqueeze");
+            logits = model
+                .forward(&step, pos)
+                .expect("eager step")
+                .squeeze(0)
+                .expect("squeeze")
+                .to_dtype(DType::F32)
+                .expect("f32")
+                .to_vec1::<f32>()
+                .expect("vec");
+            pos += 1;
+        }
+        let mut graph = None;
+        let mut graph_ids = Vec::new();
+        for (i, tok) in eager_ids.iter().enumerate() {
+            let out = plain_step_graph(&mut model, &device, &mut graph, *tok, prompt.len() + i)
+                .expect("graph step");
+            graph_ids.push(argmax_f32(&out));
+        }
+        assert_eq!(
+            graph.as_ref().expect("graph captured").bucket,
+            64,
+            "test must cross the 32 to 64 bucket boundary"
+        );
+        assert_eq!(
+            &graph_ids[..steps - 1],
+            &eager_ids[1..steps],
             "graph ids {graph_ids:?} eager ids {eager_ids:?}"
         );
     }

@@ -148,6 +148,17 @@ fn masked_fill(on_false: &Tensor, mask: &Tensor, on_true: &Tensor) -> Result<Ten
     Ok(m)
 }
 
+/// Smallest power-of-two KV bucket (at least 32) that holds `kv_len` positions.
+/// Plain decode and graph decode pad attention to the same bucket so both run
+/// the same attention GEMM shapes and produce matching logits.
+fn plain_decode_bucket(kv_len: usize) -> usize {
+    let mut bucket = 32usize;
+    while bucket < kv_len {
+        bucket *= 2;
+    }
+    bucket
+}
+
 impl LayerWeights {
     fn apply_rotary_emb(&self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
         let _enter = self.span_rot.enter();
@@ -209,6 +220,37 @@ impl LayerWeights {
         };
         self.kv_cache = Some((k.clone(), v.clone()));
 
+        // Decode steps pad the KV cache to the same fixed bucket that the
+        // CUDA graph uses. Extra rows are zero and masked out. With identical
+        // shapes both paths run the same attention reduction order, which
+        // matters because quantized matmuls quantize activations.
+        let (k, v, decode_mask) = if seq_len == 1 {
+            let kv_len = k.dims()[2];
+            let bucket = plain_decode_bucket(kv_len);
+            let (k, v) = if bucket > kv_len {
+                let pad = bucket - kv_len;
+                let (b, h, _, d) = k.dims4()?;
+                let k_pad = Tensor::zeros((b, h, pad, d), k.dtype(), k.device())?;
+                let v_pad = Tensor::zeros((b, h, pad, d), v.dtype(), v.device())?;
+                (
+                    Tensor::cat(&[&k, &k_pad], 2)?,
+                    Tensor::cat(&[&v, &v_pad], 2)?,
+                )
+            } else {
+                (k, v)
+            };
+            let positions = Tensor::arange(0u32, bucket as u32, dev)?;
+            let pos_b = Tensor::new(&[index_pos as u32], dev)?
+                .reshape((1, 1, 1, 1))?
+                .broadcast_as((1, 1, 1, bucket))?;
+            let allowed = positions
+                .reshape((1, 1, 1, bucket))?
+                .le(&pos_b)?;
+            (k, v, Some(allowed))
+        } else {
+            (k, v, None)
+        };
+
         // Support for MQA, useful for 70B models and mistral.
         let k = repeat_kv(k, self.n_head / self.n_kv_head)?;
         let v = repeat_kv(v, self.n_head / self.n_kv_head)?;
@@ -216,11 +258,16 @@ impl LayerWeights {
         let att = op_prof("attn_qk", x.device(), || {
             Ok((q.matmul(&k.t()?)? / (self.head_dim as f64).sqrt())?)
         })?;
-        let att = match mask {
-            None => att,
-            Some(mask) => {
-                let mask = mask.broadcast_as(att.shape())?;
-                masked_fill(&att, &mask, &self.neg_inf)?
+        let att = if let Some(allowed) = &decode_mask {
+            let allowed = allowed.broadcast_as(att.dims())?;
+            allowed.where_cond(&att, &self.neg_inf.broadcast_as(att.dims())?)?
+        } else {
+            match mask {
+                None => att,
+                Some(mask) => {
+                    let mask = mask.broadcast_as(att.shape())?;
+                    masked_fill(&att, &mask, &self.neg_inf)?
+                }
             }
         };
         let att = op_prof("attn_softmax", x.device(), || {
@@ -292,11 +339,29 @@ impl LayerWeights {
         let mut ys = Vec::with_capacity(seq_len);
         for r in 0..seq_len {
             let q_r = q.narrow(2, r, 1)?;
-            let k_slice = k_rep.narrow(2, 0, kv_start + r + 1)?;
-            let v_slice = v_rep.narrow(2, 0, kv_start + r + 1)?;
+            let kv_len = kv_start + r + 1;
+            let bucket = plain_decode_bucket(kv_len);
+            let (k_slice, v_slice) = if bucket > kv_len {
+                let pad = bucket - kv_len;
+                let (b, h, _, d) = k_rep.dims4()?;
+                let k_pad = Tensor::zeros((b, h, pad, d), k_rep.dtype(), dev)?;
+                let v_pad = Tensor::zeros((b, h, pad, d), v_rep.dtype(), dev)?;
+                let k_slice = Tensor::cat(&[&k_rep.narrow(2, 0, kv_len)?, &k_pad], 2)?;
+                let v_slice = Tensor::cat(&[&v_rep.narrow(2, 0, kv_len)?, &v_pad], 2)?;
+                (k_slice, v_slice)
+            } else {
+                (k_rep.narrow(2, 0, kv_len)?, v_rep.narrow(2, 0, kv_len)?)
+            };
+            let positions = Tensor::arange(0u32, bucket as u32, dev)?;
+            let pos_b = Tensor::new(&[(kv_len - 1) as u32], dev)?
+                .reshape((1, 1, 1, 1))?
+                .broadcast_as((1, 1, 1, bucket))?;
+            let allowed = positions.reshape((1, 1, 1, bucket))?.le(&pos_b)?;
             let att = (q_r.matmul(&k_slice.t()?)? / (self.head_dim as f64).sqrt())?;
+            let allowed = allowed.broadcast_as(att.dims())?;
+            let att = allowed.where_cond(&att, &self.neg_inf.broadcast_as(att.dims())?)?;
             let att = candle_nn::ops::softmax_last_dim(&att)?;
-            let y = att.matmul(&v_slice)?;
+            let y = att.matmul(&v_slice.contiguous()?)?;
             ys.push(y);
         }
         let y = if seq_len == 1 {

@@ -28,10 +28,9 @@ RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --pr
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-COPY .cargo ./.cargo
 
-# Build release binary. Target-dir is set in .cargo/config.toml but Docker runs on the
-# Linux host path, so we override here to keep the build cache inside /build/target.
+# Build the release binary in the container target directory. Local .cargo/
+# config is ignored by Git and may not exist in a clean checkout.
 RUN cargo build --release --target-dir /build/target
 
 # ---------------------------------------------------------------

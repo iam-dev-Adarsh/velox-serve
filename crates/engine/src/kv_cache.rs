@@ -600,4 +600,111 @@ mod tests {
         assert_eq!(stats.cached_blocks, 2);
         assert_eq!((stats.prefix_cache_hits, stats.prefix_cache_misses), (0, 2));
     }
+
+    fn cache_one_block(cache: &mut PrefixCache, offset: u32) -> usize {
+        let prompt = ids(BLOCK_TOKENS, offset);
+        let mut plan = cache.begin_request(&prompt, BLOCK_TOKENS).unwrap();
+        let block = plan.new_blocks[0];
+        cache.store_block(&mut plan, 0, &[1; 16]).unwrap();
+        cache.finish_request(plan, &prompt, BLOCK_TOKENS);
+        block
+    }
+
+    fn pool_counts(cache: &PrefixCache) -> (usize, usize, usize) {
+        let s = cache.stats();
+        (s.free_blocks, s.used_blocks, s.cached_blocks)
+    }
+
+    #[test]
+    fn full_pool_evicts_the_least_recently_used_leaf_after_a_hit() {
+        let mut cache = PrefixCache::new(3, 16);
+        let a = cache_one_block(&mut cache, 1);
+        let b = cache_one_block(&mut cache, 101);
+
+        // Leave one suffix token so the whole first block can match.
+        let prompt = ids(BLOCK_TOKENS + 1, 1);
+        let hit = cache.begin_request(&prompt, BLOCK_TOKENS).unwrap();
+        assert_eq!(hit.reused_blocks, [a]);
+        cache.finish_request(hit, &prompt, BLOCK_TOKENS);
+        let c = cache_one_block(&mut cache, 201);
+        assert_eq!(pool_counts(&cache), (0, 3, 3));
+
+        // Insertion order is A, B, C, but the oldest access is now B.
+        let cold = [301];
+        let plan = cache.begin_request(&cold, BLOCK_TOKENS).unwrap();
+        assert_eq!(plan.new_blocks, [b]);
+        assert_eq!(pool_counts(&cache), (0, 3, 2));
+        let lookup = |offset| {
+            let probe = ids(BLOCK_TOKENS + 1, offset);
+            cache.match_blocks(&probe, BLOCK_TOKENS).1
+        };
+        assert_eq!(lookup(1), [a]);
+        assert!(lookup(101).is_empty());
+        assert_eq!(lookup(201), [c]);
+        assert!(!cache.nodes[0].children.contains_key(&101));
+        cache.finish_request(plan, &cold, BLOCK_TOKENS);
+        assert_eq!(pool_counts(&cache), (1, 2, 2));
+    }
+
+    #[test]
+    fn failed_reservations_preserve_other_borrowers_of_a_cached_leaf() {
+        let mut cache = PrefixCache::new(3, 16);
+        let a = cache_one_block(&mut cache, 1);
+        let b = cache_one_block(&mut cache, 101);
+        let prompt = ids(BLOCK_TOKENS + 1, 1);
+        let first = cache.begin_request(&prompt, BLOCK_TOKENS).unwrap();
+        let node = first.reused_nodes[0];
+        assert_eq!(first.reused_blocks, [a]);
+        assert_eq!(cache.nodes[node].refcount, 1);
+
+        let second = cache.begin_request(&prompt, BLOCK_TOKENS).unwrap();
+        assert_eq!(second.reused_nodes, [node]);
+        assert_eq!(second.reused_blocks, [a]);
+        assert_eq!(second.new_blocks, [b]);
+        assert_ne!(first.new_blocks[0], second.new_blocks[0]);
+        assert_ne!(first.new_blocks[0], a);
+        assert_eq!(cache.nodes[node].refcount, 2);
+
+        // A failed third borrow must undo only its own reference.
+        assert_eq!(
+            cache.begin_request(&prompt, BLOCK_TOKENS).unwrap_err(),
+            KvError::OutOfBlocks { needed: 1, free: 0 }
+        );
+        assert_eq!(cache.nodes[node].refcount, 2);
+        cache.finish_request(second, &prompt, BLOCK_TOKENS);
+        assert_eq!(cache.nodes[node].refcount, 1);
+
+        // A cold request has no protected nodes. Only the first borrow pins A.
+        let cold = ids(BLOCK_TOKENS + 1, 301);
+        assert_eq!(
+            cache.begin_request(&cold, BLOCK_TOKENS).unwrap_err(),
+            KvError::OutOfBlocks { needed: 2, free: 1 }
+        );
+        assert_eq!(cache.match_blocks(&prompt, BLOCK_TOKENS).1, [a]);
+        cache.finish_request(first, &prompt, BLOCK_TOKENS);
+        assert_eq!(cache.nodes[node].refcount, 0);
+        assert_eq!(pool_counts(&cache), (2, 1, 1));
+    }
+
+    #[test]
+    fn explicit_protection_keeps_an_unborrowed_leaf_until_eviction() {
+        let mut cache = PrefixCache::new(1, 16);
+        let block = cache_one_block(&mut cache, 1);
+        let prompt = ids(BLOCK_TOKENS + 1, 1);
+        let node = cache.match_blocks(&prompt, BLOCK_TOKENS).2[0];
+        assert_eq!(cache.nodes[node].refcount, 0);
+        assert!(!cache.evict_one(&[node]));
+        assert_eq!(cache.match_blocks(&prompt, BLOCK_TOKENS).1, [block]);
+
+        assert!(cache.evict_one(&[]));
+        assert!(!cache.nodes[0].children.contains_key(&prompt[0]));
+        assert_eq!(cache.nodes[node].block, None);
+        assert!(cache.block_bytes(block).is_none());
+        assert_eq!(pool_counts(&cache), (1, 0, 0));
+
+        let plan = cache.begin_request(&[301], BLOCK_TOKENS).unwrap();
+        assert_eq!(plan.new_blocks, [block]);
+        cache.finish_request(plan, &[301], BLOCK_TOKENS);
+        assert_eq!(pool_counts(&cache), (1, 0, 0));
+    }
 }

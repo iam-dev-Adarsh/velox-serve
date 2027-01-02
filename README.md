@@ -239,3 +239,5 @@ See [ROADMAP.md](ROADMAP.md) for the next milestones. Want to help? Pick a [good
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for build, test, commit, and PR guidance. Issues are welcome first for big changes. The project is licensed under Apache License 2.0; see [LICENSE](LICENSE).
+
+If velox-serve is useful to you, a star on this repository helps other people find it. Thank you for stopping by.
